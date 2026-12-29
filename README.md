@@ -1,0 +1,12 @@
+# Hedgerow Command (working title)
+
+A two-player WWII platoon game for Windows. Players share one computer for now; peer-to-peer play comes later.
+
+- `rules/`: all game rules, no graphics. Numbers to balance are in `Tuning` and `Weapon` in `Model.cs`.
+- `game/`: the Godot 4.7.2 (.NET) project. Open `game/project.godot` in Godot and press F5.
+- `tests/`: run with `dotnet run --project tests`.
+- `build/`: exported game (not in git). Keep the `.exe` and its `data_` folder together.
+
+Export from the repository root:
+
+    <godot console exe> --headless --path game --export-release Windows ../build/HedgerowCommand.exe
