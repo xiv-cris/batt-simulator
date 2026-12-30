@@ -59,8 +59,8 @@ public partial class UiTest : Node
     private async Task Settle()
     {
         // Units glide to their new place; wait so clicks land on them.
-        for (int i = 0; i < 600 && Game.Match.Units.Any(u => u.Alive && Game.ToScreen(u.Pos).DistanceTo(Game.CounterOf(u)) > 200); i++) await Frames(1);
-        await ToSignal(GetTree().CreateTimer(0.25), SceneTreeTimer.SignalName.Timeout);
+        for (int i = 0; i < 20000 && Game.Gliding; i++) await Frames(1);
+        await Frames(3);
     }
 
     private async Task Tap(Key key, float seconds)
@@ -87,6 +87,8 @@ public partial class UiTest : Node
                 await Tap(Key.T, 0.05f); await Snap("above");
                 await Tap(Key.Home, 0.05f);
             }
+            // Only animations run faster; clicks and rules are unaffected.
+            Engine.TimeScale = 6;
             for (int step = 0; Game.Match.Phase != Phase.Over; step++)
             {
                 if (step > 600) throw new Exception("battle did not finish");
@@ -117,14 +119,15 @@ public partial class UiTest : Node
                 if (phase == Phase.ChooseShot)
                     await Click(Game.CounterOf(m.Living(1 - m.Decider).First(e => m.CanTarget(m.Active!, e))));
                 else await GiveOne(m, r, done);
-                if (m.Log.Count == before && m.Phase == phase) throw new Exception($"click had no effect at step {step} in {phase}");
+                if (m.Log.Count == before && m.Phase == phase) await Snap("stuck");
+                if (m.Log.Count == before && m.Phase == phase) throw new Exception($"click had no effect at step {step} in {phase}: {Game.Describe}");
             }
             await SnapOnce("over");
             await Press("New battle");
             if (Game.Match.Turn != 1 || Game.Match.Phase != Phase.ChooseOrder) throw new Exception("new battle did not start");
         }
         GD.Print("Used by mouse: " + string.Join(", ", done.Order()));
-        foreach (var need in new[] { "Fire", "Advance", "Run", "Ambush", "Rally", "Down", "Assault", "Keep", "ReactDown", "ReactAmbush", "Extra", "Declined", "Capture" })
+        foreach (var need in new[] { "Fire", "Advance", "Run", "Ambush", "Rally", "Down", "Assault", "Keep", "ReactDown", "ReactAmbush", "Extra", "Declined", "Capture", "Enter", "Stairs", "Leave", "Mortar", "Sniper" })
             if (!done.Contains(need)) throw new Exception("never used: " + need);
         GD.Print("UITEST PASSED");
     }
@@ -141,7 +144,8 @@ public partial class UiTest : Node
         var mine = m.Living(p).Where(m.CanOrder).ToList();
         var foes = m.Living(1 - p).ToList();
         var pair = (from a in mine from b in foes where m.Check(new GiveOrder(p, a.Id, Order.Run, null, b.Id)) == null select (a, b)).FirstOrDefault();
-        var u = pair.a ?? mine[r.Next(mine.Count)];
+        var indoors = done.Contains("Stairs") && done.Contains("Leave") ? null : mine.FirstOrDefault(x => x.House != null && x.Pins == 0);
+        var u = pair.a ?? indoors ?? mine[r.Next(mine.Count)];
         await Click(Game.CounterOf(u));
         if (pair.a != null)
         {
@@ -152,16 +156,37 @@ public partial class UiTest : Node
         if (u.Pins > 1 || (u.Pins > 0 && !done.Contains("Rally"))) { await Press("Rally"); done.Add("Rally"); return; }
         int roll = r.Next(10);
         if (roll == 0) { await Press("Down"); done.Add("Down"); return; }
-        if (roll == 1) { await Press("Ambush"); done.Add("Ambush"); return; }
+        if (roll == 1 && u.Kind != UnitKind.Mortar) { await Press("Ambush"); done.Add("Ambush"); return; }
         var target = foes.FirstOrDefault(e => m.CanTarget(u, e));
-        if (target != null && roll < 6)
+        if (target != null && roll < 6 && (u != indoors || !done.Contains("Mortar")))
         {
-            await Press("Fire"); await Hover(Game.CounterOf(target)); await SnapOnce("aim");
-            await Click(Game.CounterOf(target)); done.Add("Fire");
+            await Press("Fire"); await Hover(Game.CounterOf(target)); await SnapOnce("aim"); if (u.Kind is UnitKind.Mortar or UnitKind.Sniper) { await SnapOnce("aim_" + u.Kind); done.Add(u.Kind.ToString()); } if (u.House != null) await SnapOnce("aim_from_house");
+            await Click(Game.CounterOf(target)); done.Add("Fire"); if (u.Kind == UnitKind.Mortar && m.Phase == Phase.ReactDown) await Press("Stay up"); if (u.Kind == UnitKind.Mortar) await SnapOnce("bomb");
             return;
         }
+        bool goOut = u == indoors && done.Contains("Stairs");
+        // Go into a house, or use the stairs of the one it is in.
+        for (int h = 0; h < m.Field.Houses.Count && !goOut; h++)
+        {
+            var go = new GiveOrder(p, u.Id, Order.Run, null, null, h, u.House == h ? 1 - u.Floor : r.Next(2));
+            var at = Game.RoofOnScreen(h);
+            if (u.House == h && done.Contains("Stairs") && r.Next(2) == 0) continue;
+            if (m.Check(go) != null || Game.HouseUnder(at) != h || (Game.UnitAt(at) is { } there && there != u)) continue;
+            bool stairs = u.House == h;
+            await Press("Run");
+            if (!Game.VisibleButtons.Any(b => ((Button)b).Text.StartsWith(go.Floor > 0 ? "Houses: go up" : "Houses: ground"))) await Press("Houses:");
+            await Hover(at); await SnapOnce("enter");
+            await Click(at);
+            // An ambush may stop it at the door first.
+            if (m.Phase != Phase.ReactAmbush && u.Order == Order.Run && u.Alive && (u.House != h || u.Floor != go.Floor))
+                throw new Exception($"did not enter house {h} floor {go.Floor}: {m.Phase}, house {u.House}, floor {u.Floor}\n" + string.Join("\n", m.Log.TakeLast(6).Select(e => e.Text)));
+            done.Add(stairs ? "Stairs" : "Enter");
+            return;
+        }
+        bool leaving = u.House != null;
         var order = r.Next(2) == 0 ? Order.Run : Order.Advance;
         float reach = order == Order.Run ? 29 : 14; // shortened below if the goal is nearer
+        if (r.Next(3) == 0) foes = foes.Where(e => e.House != null).DefaultIfEmpty(foes[0]).ToList();
         var foe = foes.OrderBy(e => V.Distance(e.Pos, u.Pos)).First();
         // Half the time head for the nearest flag this side does not hold.
         var flag = Enumerable.Range(0, m.Field.Objectives.Count).Where(i => m.HolderOf(i) != p).Select(i => m.Field.Objectives[i].Pos)
@@ -171,14 +196,15 @@ public partial class UiTest : Node
         {
             float a = MathF.Atan2(goal.Y - u.Pos.Y, goal.X - u.Pos.X) + (float)(r.NextDouble() - 0.5) * i / 15f;
             var to = u.Pos + MathF.Min(reach, V.Distance(goal, u.Pos)) * (1 - i / 100f) * new V(MathF.Cos(a), MathF.Sin(a));
-            if (m.Check(new GiveOrder(p, u.Id, order, to)) != null) continue;
+            if (m.Check(new GiveOrder(p, u.Id, order, to)) != null || m.Field.Houses.Any(h => h.Contains(to))) continue;
             var at = Game.ToScreen(to);
             // Skip spots hidden behind a hill or under a counter, as a player would.
             if (Game.UnitAt(at) != null || Game.GroundUnder(at) is not V g || V.Distance(g, to) > 0.5f || m.Check(new GiveOrder(p, u.Id, order, g)) != null) continue;
             await Press(order.ToString()); await Hover(at); await SnapOnce("move");
-            await Click(at); done.Add(order.ToString());
+            await Click(at); done.Add(order.ToString()); if (leaving) done.Add("Leave");
             return;
         }
-        await Press("Ambush"); done.Add("Ambush");
+        var rest = u.Kind == UnitKind.Mortar ? "Down" : "Ambush";
+        await Press(rest); done.Add(rest);
     }
 }

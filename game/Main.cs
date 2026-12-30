@@ -19,8 +19,9 @@ public partial class Main : Node3D
     private Order _order;
     private Vector2 _mouse;
     private V? _cursor;
+    private int _floor = 1;
     private int _logShown;
-    private readonly List<(Vector3 From, Vector3 To, float Left)> _tracers = new();
+    private readonly List<(Vector3 From, Vector3 To, float Left, bool Blast)> _tracers = new();
     private readonly HashSet<int> _keep = new();
     private Font _font = null!;
     private Label _title = null!, _prompt = null!, _hint = null!;
@@ -39,9 +40,11 @@ public partial class Main : Node3D
     /// <summary>Where a point on the ground appears on screen.</summary>
     public Vector2 ToScreen(V p) => _camera.UnprojectPosition(_world.On(p));
     /// <summary>Where the counter floating above a unit appears on screen.</summary>
-    public Vector2 CounterOf(Unit u) => _camera.UnprojectPosition(_world.On(_world.Shown(u), 7));
+    public Vector2 CounterOf(Unit u) => _camera.UnprojectPosition(_world.Over(u, u.House != null ? 8 : 7));
+    public int? HouseUnder(Vector2 screen) =>
+        screen.X >= PanelX ? null : _world.HouseHit(_camera.ProjectRayOrigin(screen), _camera.ProjectRayNormal(screen));
     public V? GroundUnder(Vector2 screen) =>
-        screen.X >= PanelX ? null : _world.Hit(_camera.ProjectRayOrigin(screen), _camera.ProjectRayNormal(screen));
+        screen.X >= PanelX || HouseUnder(screen) != null ? null : _world.Hit(_camera.ProjectRayOrigin(screen), _camera.ProjectRayNormal(screen));
 
     public override void _Ready()
     {
@@ -59,7 +62,7 @@ public partial class Main : Node3D
         _prompt = AddLabel(new(1108, 12), new(360, 78), 18);
         _buttons = new VBoxContainer { Position = new(1108, 94), Size = new(360, 330) };
         _ui.AddChild(_buttons);
-        _hint = AddLabel(new(1108, 372), new(360, 140), 15);
+        _hint = AddLabel(new(1108, 408), new(360, 105), 15);
         _log = new RichTextLabel { Position = new(1108, 516), Size = new(360, 264), ScrollFollowing = true };
         _log.AddThemeFontSizeOverride("normal_font_size", 14);
         _ui.AddChild(_log);
@@ -100,7 +103,7 @@ public partial class Main : Node3D
         {
             var e = Match.Log[_logShown];
             _log.AppendText(e.Text + "\n");
-            if (e.Kind == EventKind.Shot) _tracers.Add((_world.On(e.From, 2), _world.On(e.To, 2), 1.5f));
+            if (e.Kind is EventKind.Shot or EventKind.Blast) _tracers.Add((_world.On(e.From, 2 + e.FromUp), _world.On(e.To, 2 + e.ToUp), 1.5f, e.Kind == EventKind.Blast));
         }
         _title.Text = $"Turn {Math.Min(Match.Turn, Tuning.Turns)} of {Tuning.Turns}     Dice in bag: Allies {Match.DiceInBag(0)}, Germans {Match.DiceInBag(1)}     Points: Allies {Match.Points(0)}, Germans {Match.Points(1)}";
         BuildPanel();
@@ -109,7 +112,7 @@ public partial class Main : Node3D
     private void BuildPanel()
     {
         foreach (var c in _buttons.GetChildren()) { _buttons.RemoveChild(c); c.QueueFree(); }
-        _hint.Text = "";
+        _hint.Text = Tip();
         int p = Match.Decider;
         string side = Match.Sides[p];
         switch (Match.Phase)
@@ -126,11 +129,13 @@ public partial class Main : Node3D
                 _prompt.Text = $"{side} {u.Name}: {u.Men.Count} men, pins: {u.Pins}, morale {Match.MoraleOf(u)}. " +
                     (_order == Order.None ? "Choose an order." : _order == Order.Fire ? "Click a target." : _order == Order.Run ? "Click a spot, or an enemy to assault." : "Click a spot to move to.");
                 AddOrder(Order.Fire, "Fire: shoot at full effect");
-                AddOrder(Order.Advance, $"Advance: move {Tuning.Advance} m, " + (u.Men.Any(w => w.SetUp) ? "but can't fire the MG" : "then shoot"));
+                AddOrder(Order.Advance, $"Advance: move {Tuning.Advance} m, " + (u.Men.Any(w => w.SetUp) ? "but can't fire its " + (u.Kind == UnitKind.MachineGun ? "MG" : u.Kind == UnitKind.Mortar ? "mortar" : "rifle") : "then shoot"));
                 AddOrder(Order.Run, $"Run: move {Tuning.Run} m, or assault");
                 AddOrder(Order.Ambush, "Ambush: wait for an enemy to move");
                 AddOrder(Order.Rally, "Rally: try to remove all pins");
                 AddOrder(Order.Down, "Down: take cover");
+                if (_order is Order.Advance or Order.Run)
+                    AddButton(_floor > 0 ? "Houses: go upstairs (click to change)" : "Houses: ground floor (click to change)", () => { _floor = 1 - _floor; BuildPanel(); });
                 break;
             case Phase.ChooseShot:
                 _prompt.Text = $"{side} {Match.Active!.Name} has advanced. Click a target.";
@@ -173,6 +178,7 @@ public partial class Main : Node3D
             else { _order = o; BuildPanel(); }
         });
         if (_order == o) b.Modulate = Gold;
+        b.Disabled = o == Order.Ambush && _selected!.Kind == UnitKind.Mortar;
     }
 
     private Button AddButton(string text, Action act)
@@ -188,8 +194,23 @@ public partial class Main : Node3D
 
     public Unit? UnitAt(Vector2 p)
     {
-        float Gap(Unit u) => Math.Min(CounterOf(u).DistanceTo(p), ToScreen(_world.Shown(u)).DistanceTo(p));
-        return Match.Units.Where(u => u.Alive && Gap(u) < 20).OrderBy(Gap).FirstOrDefault();
+        // Counters are drawn on top, so they win over soldiers standing behind them.
+        float Gap(Unit u)
+        {
+            float counter = CounterOf(u).DistanceTo(p), foot = ToScreen(_world.Shown(u)).DistanceTo(p);
+            return counter < 20 ? counter : foot < 20 ? 100 + foot : float.MaxValue;
+        }
+        // Where counters overlap, one that the current step can use wins over the rest.
+        bool Useful(Unit u) => Match.Phase == Phase.ChooseShot ? Match.CanTarget(Match.Active!, u) : Match.Phase == Phase.ChooseOrder && _order switch
+        {
+            Order.None => Match.CanOrder(u),
+            Order.Fire => Match.CanTarget(_selected!, u),
+            Order.Run => Match.Check(new GiveOrder(Match.Decider, _selected!.Id, Order.Run, null, u.Id)) == null,
+            _ => false
+        };
+        return Match.Units.Where(u => u.Alive && Gap(u) < float.MaxValue)
+            .OrderByDescending(Useful).ThenBy(Gap).FirstOrDefault()
+            ?? (HouseUnder(p) is int h ? Match.Units.FirstOrDefault(u => u.Alive && u.House == h) : null);
     }
 
     private GiveOrder? OrderAt(Vector2 p)
@@ -200,6 +221,7 @@ public partial class Main : Node3D
         {
             Order.Fire when enemy != null => new(Match.Decider, _selected.Id, Order.Fire, null, enemy.Id),
             Order.Run when enemy != null => new(Match.Decider, _selected.Id, Order.Run, null, enemy.Id),
+            Order.Run or Order.Advance when HouseUnder(p) is int h => new(Match.Decider, _selected.Id, _order, null, null, h, _floor),
             Order.Run or Order.Advance when GroundUnder(p) is V to => new(Match.Decider, _selected.Id, _order, to),
             _ => null
         };
@@ -224,7 +246,7 @@ public partial class Main : Node3D
         var hit = UnitAt(_mouse);
         if (Match.Phase == Phase.ChooseShot) { if (hit != null) Send(new Shoot(Match.Decider, hit.Id)); return; }
         if (Match.Phase != Phase.ChooseOrder) return;
-        if (hit != null && hit.Owner == Match.Decider)
+        if (hit != null && hit.Owner == Match.Decider && !(hit == _selected && hit.House != null && HouseUnder(_mouse) == hit.House && _order is Order.Advance or Order.Run))
         {
             if (!Match.CanOrder(hit)) { _hint.Text = Match.Check(new GiveOrder(Match.Decider, hit.Id, Order.Down)) ?? ""; return; }
             _selected = hit; _order = Order.None; BuildPanel();
@@ -244,26 +266,38 @@ public partial class Main : Node3D
             var why = Match.Check(g);
             if (why != null) _hint.Text = why;
             else if (g.Order == Order.Fire) _hint.Text = Odds(_selected!, over!, false);
-            else if (g.TargetId != null) _hint.Text = $"Assault {over!.Name}: {over.Men.Count} men.";
-            else _hint.Text = MoveHint(_selected!.Pos, g.Destination!.Value);
+            else if (g.TargetId != null) _hint.Text = $"Assault {over!.Name}: {over.Men.Count} men." + (over.House != null && over.Order != Order.Down ? " They hold a house, so they strike first." : "");
+            else _hint.Text = MoveHint(g);
         }
         else if (over != null && Match.Phase is Phase.ChooseOrder or Phase.ChooseShot)
-            _hint.Text = over == null ? "" : $"{Match.Label(over)}: {over.Men.Count} men, pins: {over.Pins}, order: {over.Order}, height: {Match.Field.GroundAt(over.Pos):0} m";
-        else if (Match.Phase is Phase.ChooseOrder or Phase.ChooseShot) _hint.Text = "";
+            _hint.Text = over == null ? "" : $"{Match.Label(over)}: {over.Men.Count} men, pins: {over.Pins}, order: {over.Order}, height: {Match.Field.StandingAt(over.Spot):0} m{(over.House == null ? "" : over.Floor > 0 ? ", upstairs in a house" : ", in a house")}";
+        else if (Match.Phase is Phase.ChooseOrder or Phase.ChooseShot) _hint.Text = Tip();
     }
 
-    private string MoveHint(V from, V to)
+    private string Tip() => Match.Phase != Phase.ChooseOrder ? "" : _selected?.Kind switch
     {
-        float climb = Match.Field.Climb(from, to);
-        return $"Move costs {Match.Field.MoveCost(from, to):0} m" + (climb >= 0.5f ? $", including {climb:0} m of climbing" : "") + $". Height there: {Match.Field.GroundAt(to):0} m." +
+        UnitKind.Mortar => $"Mortar: {Weapon.Mortar.MinRange:0} to {Weapon.Mortar.Range:0} m. Fires over obstacles at anything a friend can see. Best against big squads and houses.",
+        UnitKind.Sniper => "Sniper: ignores range and target size, weakens cover, and takes the most valuable soldier first.",
+        _ => ""
+    };
+
+    private string MoveHint(GiveOrder g)
+    {
+        var plan = Match.Plan(g);
+        V to = plan.End;
+        float climb = Match.Field.Climb(plan.Start, to);
+        if (plan.House != null) return $"Move costs {plan.Cost:0} m. Into the house, {(plan.Floor > 0 ? "upstairs" : "ground floor")}: 4+ save.";
+        return $"Move costs {plan.Cost:0} m" + (climb >= 0.5f ? $", including {climb:0} m of climbing" : "") + $". Height there: {Match.Field.GroundAt(to):0} m." +
             string.Concat(Match.Field.Objectives.Where(o => V.Distance(o.Pos, to) <= Tuning.ObjectiveRadius).Select(o => $" On the {o.Name} objective."));
     }
 
     private string Odds(Unit s, Unit t, bool moved)
     {
         var o = Match.Preview(s, t, moved);
+        if (o.Kind == WeaponKind.Mortar)
+            return $"Bomb lands on {o.HitOn}+ ({o.Modifiers.TrimStart()}), damage on {o.DamageOn}+, {(o.SaveOn <= 6 ? $"saves on {o.SaveOn}+" : "no save")}. A hit adds {Tuning.MortarPins} pins. Average losses: {o.Casualties:0.0}".Replace(" ()", "");
         string save = o.SaveOn <= 6 ? $"saves on {o.SaveOn}+" : "no save";
-        return $"{o.Shots} shots, hit on {o.HitOn}+{(o.Modifiers == "" ? "" : $" ({o.Modifiers})")}, damage on {o.DamageOn}+, {save} (cover: {o.Cover}{(Match.Field.HighGround(s.Pos, t.Pos) ? ", high ground" : "")}). Average losses: {o.Casualties:0.0}";
+        return $"{o.Shots} {(o.Shots == 1 ? "shot" : "shots")}, hit on {o.HitOn}+{(o.Modifiers == "" ? "" : $" ({o.Modifiers})")}, damage on {o.DamageOn}+, {save} (cover: {o.Cover}{(Match.Field.HighGround(s.Spot, t.Spot) ? ", high ground" : "")}). Average losses: {o.Casualties:0.0}";
     }
 
     // ---------- Camera ----------
@@ -299,7 +333,7 @@ public partial class Main : Node3D
         MoveCamera((float)delta);
         _world.Animate(Match, (float)delta);
         var viewer = Match.Phase == Phase.ChooseShot ? Match.Active : _order == Order.Fire ? _selected : null;
-        if (viewer != _painted) { _painted = viewer; _world.Paint(viewer); }
+        if (viewer != _painted) { _painted = viewer; _world.Paint(Match, viewer); }
         for (int i = _tracers.Count - 1; i >= 0; i--)
         {
             var t = _tracers[i]; t.Left -= (float)delta;
@@ -318,10 +352,10 @@ public partial class Main : Node3D
     {
         for (int i = 0; i < Match.Field.Objectives.Count; i++) DrawObjective(i);
         DrawAim();
-        foreach (var t in _tracers) Line(t.From, t.To, new Color(Gold, Math.Min(1, t.Left)), 3);
+        foreach (var t in _tracers) DrawTracer(t.From, t.To, t.Left, t.Blast);
         foreach (var u in Match.Units.Where(u => u.Alive).OrderBy(u => CounterOf(u).Y)) DrawUnit(u);
         Text(new(12, 753), $"Flags: be the only side inside the circle when a turn ends to capture. {Tuning.HoldPoints} point per flag each turn, {Tuning.KillPoints} per enemy unit destroyed.", 13, Colors.White);
-        Text(new(12, 772), "Hedge 5+ save     Stone wall 4+ save     Woods 5+ save, slow     Yellow dots: pins     Dark ground while aiming: out of sight or range", 13, Colors.White);
+        Text(new(12, 772), "Hedge 5+ save     Stone wall 4+ save     Woods 5+ save, slow     Houses 4+ save, one unit each     Yellow dots: pins     Dark ground while aiming: out of sight or range", 13, Colors.White);
         Text(new(12, 791), "Move view: WASD     Rotate: Q, E or middle-drag     Zoom: wheel     From above: T     Reset view: Home     Cancel: right-click", 13, Colors.White);
     }
 
@@ -334,6 +368,16 @@ public partial class Main : Node3D
             var b = centre + r * new V(MathF.Cos((i + 1) * MathF.Tau / 180), MathF.Sin((i + 1) * MathF.Tau / 180));
             if (Match.Field.Inside(a) && Match.Field.Inside(b)) Line(_world.On(a, 0.3f), _world.On(b, 0.3f), c, 2);
         }
+    }
+
+    private void DrawTracer(Vector3 from, Vector3 to, float left, bool blast)
+    {
+        var color = new Color(Gold, Math.Min(1, left));
+        if (!blast) { Line(from, to, color, 3); return; }
+        // A bomb flies in a high arc and ends in a burst.
+        Vector3 At(float t) => from.Lerp(to, t) + new Vector3(0, 100 * t * (1 - t), 0);
+        for (int i = 0; i < 24; i++) Line(At(i / 24f), At((i + 1) / 24f), color, 2);
+        if (!_camera.IsPositionBehind(to)) _overlay.DrawCircle(_camera.UnprojectPosition(to), 8 + 16 * (1.5f - left), new Color(1, 0.55f, 0.2f, Math.Min(0.8f, left * 0.6f)));
     }
 
     private void DrawAim()
@@ -349,7 +393,8 @@ public partial class Main : Node3D
             : OrderAt(_mouse) is { } g ? Match.Check(g) == null : null;
         if (legal is not bool ok) return;
         var color = ok ? Gold : Bad;
-        if (over != null && over.Owner != u.Owner && _order != Order.Advance) Line(_world.On(u.Pos, 2), _world.On(over.Pos, 2), color, 3);
+        if (over != null && over.Owner != u.Owner && _order != Order.Advance) Line(_world.Over(u, 2), _world.Over(over, 2), color, 3);
+        else if (HouseUnder(_mouse) is int h) Line(_world.Over(u, 2), _world.On(Match.Field.Houses[h].Centre, _floor * Tuning.FloorHeight + 2), color, 3);
         else if (_cursor is V to)
             // Follows the slope, so the climb is visible.
             for (int i = 0; i < 20; i++) Line(_world.On(V.Lerp(u.Pos, to, i / 20f), 0.4f), _world.On(V.Lerp(u.Pos, to, (i + 1) / 20f), 0.4f), color, 3);
@@ -368,7 +413,7 @@ public partial class Main : Node3D
 
     private void DrawUnit(Unit u)
     {
-        var foot = _world.On(_world.Shown(u), 3);
+        var foot = _world.Over(u, 3);
         if (_camera.IsPositionBehind(foot)) return;
         var c = CounterOf(u);
         _overlay.DrawLine(_camera.UnprojectPosition(foot), c, Ink, 2);
@@ -378,11 +423,12 @@ public partial class Main : Node3D
         else if (ready) _overlay.DrawRect(box.Grow(4), Gold);
         _overlay.DrawRect(box, SideColor[u.Owner]);
         _overlay.DrawRect(box, Ink, false, 2);
-        string mark = u.Kind switch { UnitKind.MachineGun => "MG", UnitKind.Officer => "Lt", _ => u.Name[..1] };
+        string mark = u.Kind switch { UnitKind.MachineGun => "MG", UnitKind.Officer => "Lt", UnitKind.Mortar => "Mo", UnitKind.Sniper => "Sn", _ => u.Name[..1] };
         Text(c + new Vector2(-20, 6), mark, 16, Colors.White);
         Text(c + new Vector2(10, 6), u.Men.Count.ToString(), 15, Gold);
         for (int i = 0; i < Math.Min(u.Pins, 8); i++) _overlay.DrawCircle(c + new Vector2(-16 + i * 7, -20), 3, Colors.Yellow);
-        if (u.Order != Order.None) Text(c + new Vector2(27, 5), u.Order.ToString(), 14, Colors.White);
+        string tag = (u.Order == Order.None ? "" : u.Order + " ") + (u.House == null ? "" : u.Floor > 0 ? "(upstairs)" : "(in house)");
+        if (tag != "") Text(c + new Vector2(27, 5), tag, 14, Colors.White);
     }
 
     private void Text(Vector2 at, string s, int size, Color c)
@@ -390,6 +436,11 @@ public partial class Main : Node3D
         _overlay.DrawStringOutline(_font, at, s, HorizontalAlignment.Left, -1, size, 4, Ink);
         _overlay.DrawString(_font, at, s, HorizontalAlignment.Left, -1, size, c);
     }
+
+    public Vector2 RoofOnScreen(int house) => _camera.UnprojectPosition(_world.On(Match.Field.Houses[house].Centre, Tuning.HouseHeight - 1.5f));
+
+    public bool Gliding => Match.Units.Any(u => u.Alive && V.Distance(_world.Shown(u), u.Pos) > 0.2f);
+    public string Describe => $"order {_order}, selected {_selected?.Name}, hint: {_hint.Text}";
 
     // Used by UiTest to press what a player would see.
     public IEnumerable<BaseButton> VisibleButtons => _buttons.GetChildren().OfType<BaseButton>();

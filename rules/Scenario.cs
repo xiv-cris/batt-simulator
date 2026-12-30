@@ -39,6 +39,8 @@ public static class Scenario
             Add("2nd Squad", UnitKind.Squad, At(18, 86), squad);
             Add("MG Team", UnitKind.MachineGun, At(24, 60), Weapon.Mmg, Weapon.Pistol, Weapon.Pistol);
             Add("Lieutenant", UnitKind.Officer, At(12, 60), Weapon.Smg, Weapon.Rifle);
+            Add("Mortar Team", UnitKind.Mortar, At(10, 76), Weapon.Mortar, Weapon.Pistol, Weapon.Pistol);
+            Add("Sniper Team", UnitKind.Sniper, At(26, 46), Weapon.SniperRifle, Weapon.Pistol);
         }
         return (f, units);
     }

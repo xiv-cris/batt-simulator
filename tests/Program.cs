@@ -273,9 +273,113 @@ Test("A machine gun cannot fire on an Advance, but its crew's pistols can", () =
     Eq(Phase.ChooseShot, near.Phase); Eq(2, near.Preview(near.Get(0), near.Get(1), true).Shots, "pistols only");
     Ok(near.Apply(new Shoot(0, 1))); Ok(near.Apply(new React(1, false)));
 });
+Battlefield Village() => new() { Houses = { new(30, 5, 12, 10) }, Barriers = { new(new(68, 0), new(68, 20), Cover.Hard) } };
+Test("Houses: entering costs extra, and the stairs cost more", () =>
+{
+    var m = M(new FakeDice(), Village(), U(0, 0, 20, 10), U(1, 1, 170, 110));
+    // 10 m to the wall, then 5 to enter, then 5 for the stairs.
+    if (m.Check(new GiveOrder(0, 0, Order.Advance, null, null, 0, 0)) is { } e) throw new Exception(e);
+    if (m.Check(new GiveOrder(0, 0, Order.Advance, null, null, 0, 1)) == null) throw new Exception("upstairs should be too far");
+    foreach (var (house, floor) in new[] { (5, 0), (-1, 0), (0, 2), (0, -1) })
+        if (m.Check(new GiveOrder(0, 0, Order.Run, null, null, house, floor)) == null) throw new Exception($"accepted house {house} floor {floor}");
+    Ok(m.Apply(new GiveOrder(0, 0, Order.Run, null, null, 0, 1)));
+    var u = m.Get(0);
+    Eq<int?>(0, u.House); Eq(1, u.Floor); Eq(new Vector2(36, 10), u.Pos);
+});
+Test("Houses: leaving is measured from the wall, and stairs work inside", () =>
+{
+    var a = U(0, 0, 36, 10); a.House = 0; a.Floor = 1;
+    var m = M(new FakeDice(), Village(), a, U(1, 1, 170, 110));
+    Eq(15f, MathF.Round(m.Plan(new GiveOrder(0, 0, Order.Advance, new(52, 10))).Cost), "10 m plus stairs");
+    if (m.Check(new GiveOrder(0, 0, Order.Advance, null, null, 0, 1)) == null) throw new Exception("moved nowhere");
+    Ok(m.Apply(new GiveOrder(0, 0, Order.Advance, null, null, 0, 0)));
+    Eq(0, a.Floor); Eq<int?>(0, a.House);
+});
+Test("Houses: hard cover inside, high ground upstairs", () =>
+{
+    var a = U(0, 0, 36, 10); a.House = 0; a.Floor = 1;
+    var m = M(new FakeDice(), Village(), a, U(1, 1, 70, 10), U(2, 1, 20, 10));
+    Eq(true, m.CanTarget(a, m.Get(1))); Eq(true, m.CanTarget(m.Get(1), a), "seen at the window");
+    Eq(false, m.Field.CanSee(new(20, 10), new(70, 10)), "still blocks others");
+    Eq(4, m.Preview(m.Get(1), a, false).SaveOn, "inside");
+    Eq(5, m.Preview(a, m.Get(1), false).SaveOn, "wall weakened from upstairs");
+    a.Floor = 0;
+    Eq(4, m.Preview(a, m.Get(1), false).SaveOn, "wall from the ground floor");
+});
+Test("Houses: one unit each", () =>
+{
+    var a = U(0, 0, 36, 10); a.House = 0;
+    var m = M(new FakeDice(), Village(), a, U(2, 0, 20, 10), U(1, 1, 170, 110));
+    if (m.Check(new GiveOrder(0, 2, Order.Run, null, null, 0)) == null) throw new Exception("shared a house");
+});
+Test("Houses: storming, defenders first unless Down, winner takes it", () =>
+{
+    foreach (bool down in new[] { false, true })
+    {
+        var d = U(1, 1, 36, 10, 2); d.House = 0; d.Floor = 1; if (down) d.Order = Order.Down;
+        var m = M(new FakeDice(down ? new[] { 1, 1, 4, 4 } : new[] { 4, 4 }), Village(), U(0, 0, 20, 10, 2), U(3, 0, 10, 60), d, U(4, 1, 170, 110));
+        Ok(m.Apply(new GiveOrder(0, 0, Order.Run, null, 1)));
+        Eq(down, m.Get(0).Alive, "attacker"); Eq(!down, d.Alive, "defender");
+        if (down) { Eq<int?>(0, m.Get(0).House); Eq(0, m.Get(0).Floor); }
+    }
+});
+Test("Houses: an ambush catches a unit leaving", () =>
+{
+    var a = U(0, 0, 36, 10); a.House = 0;
+    var amb = U(1, 1, 80, 10, 1); amb.Order = Order.Ambush;
+    var m = M(new FakeDice(1), Village(), a, amb);
+    Ok(m.Apply(new GiveOrder(0, 0, Order.Run, new(55, 10))));
+    Eq(Phase.ReactAmbush, m.Phase); Eq<int?>(null, a.House);
+    Ok(m.Apply(new React(1, true))); Eq(new Vector2(55, 10), a.Pos);
+});
+Unit Tube(int id, int owner, float x, float y) => new() { Id = id, Owner = owner, Name = "Mortar", Kind = UnitKind.Mortar, Pos = new(x, y), Men = { Weapon.Mortar, Weapon.Pistol, Weapon.Pistol } };
+Unit Sharp(int id, int owner, float x, float y) => new() { Id = id, Owner = owner, Name = "Sniper", Kind = UnitKind.Sniper, Pos = new(x, y), Men = { Weapon.SniperRifle, Weapon.Pistol } };
+Test("Mortar: fires over a house if a friend can see, but not up close", () =>
+{
+    var tube = Tube(0, 0, 10, 10); var friend = U(2, 0, 50, 40);
+    var m = M(new FakeDice(), Village(), tube, friend, U(1, 1, 60, 10), U(3, 1, 10, 30));
+    Eq(true, m.CanTarget(tube, m.Get(1)), "spotted"); Eq(5, m.Preview(tube, m.Get(1), false).HitOn);
+    Eq(false, m.CanTarget(tube, m.Get(3)), "20 m is too close");
+    friend.Pos = new(25, 10);
+    Eq(false, m.CanTarget(tube, m.Get(1)), "nobody sees it");
+    if (m.Check(new GiveOrder(0, 0, Order.Ambush)) == null) throw new Exception("mortar ambushed");
+    tube.Pos = new(36, 10); tube.House = 0;
+    Eq(false, m.CanTarget(tube, m.Get(1)), "inside a house");
+});
+Test("Mortar: ignores walls, hits harder in houses, two pins", () =>
+{
+    // Lands on 4, blast 3, three wounds; no save behind the wall.
+    var m = M(new FakeDice(4, 3, 4, 4, 4), Village(), Tube(0, 0, 100, 10), U(1, 1, 66, 10, 8));
+    Eq(Cover.None, m.Preview(m.Get(0), m.Get(1), false).Cover);
+    Ok(m.Apply(new GiveOrder(0, 0, Order.Fire, null, 1))); Ok(m.Apply(new React(1, false)));
+    Eq(5, m.Get(1).Men.Count); Eq(2, m.Get(1).Pins);
+    // Blast 1 becomes 3 hits indoors: two wounds, one saved on 5+.
+    var d = U(1, 1, 36, 10, 8); d.House = 0;
+    var h = M(new FakeDice(4, 1, 4, 4, 1, 5, 1), Village(), Tube(0, 0, 100, 10), d);
+    Ok(h.Apply(new GiveOrder(0, 0, Order.Fire, null, 1))); Ok(h.Apply(new React(1, false)));
+    Eq(7, d.Men.Count);
+});
+Test("Mortar: a miss does nothing, and small teams take at most three hits", () =>
+{
+    var m = M(new FakeDice(3), null, Tube(0, 0, 10, 10), U(1, 1, 60, 10));
+    Ok(m.Apply(new GiveOrder(0, 0, Order.Fire, null, 1))); Ok(m.Apply(new React(1, false)));
+    Eq(0, m.Get(1).Pins);
+    var s = M(new FakeDice(4, 6, 1, 1, 1), null, Tube(0, 0, 10, 10), U(1, 1, 60, 10, 3));
+    Ok(s.Apply(new GiveOrder(0, 0, Order.Fire, null, 1))); Ok(s.Apply(new React(1, false)));
+});
+Test("Sniper: ignores range and size, weakens cover, takes the best soldier", () =>
+{
+    var d = U(1, 1, 66, 10, 2); d.Men.Add(Weapon.Lmg); d.Men.Add(Weapon.Rifle);
+    var m = M(new FakeDice(3, 3, 4), Village(), Sharp(0, 0, 160, 10), d);
+    var p = m.Preview(m.Get(0), d, false);
+    Eq(3, p.HitOn); Eq(3, p.DamageOn); Eq(Cover.None, m.Field.CoverFrom(new(160, 10), new(60, 10)));
+    d.Pos = new(66, 10); Eq(5, m.Preview(m.Get(0), d, false).SaveOn, "wall counts as a hedge");
+    Ok(m.Apply(new GiveOrder(0, 0, Order.Fire, null, 1))); Ok(m.Apply(new React(1, false)));
+    Eq(3, d.Men.Count); Eq(false, d.Men.Contains(Weapon.Lmg), "machine gunner gone");
+});
 Test("2000 random full matches finish, stay valid and replay exactly", () =>
 {
-    int[] wins = new int[3]; int extra = 0, flags = 0, asked = 0, ambush = 0, assaults = 0;
+    int[] wins = new int[3]; int extra = 0, flags = 0, entered = 0, stormed = 0, bombs = 0, sniped = 0, asked = 0, ambush = 0, assaults = 0;
     for (int seed = 0; seed < 2000; seed++)
     {
         var r = new Random(seed); var m = Match.New(seed); var played = new List<Command>();
@@ -284,21 +388,24 @@ Test("2000 random full matches finish, stay valid and replay exactly", () =>
             if (played.Count > 500) throw new Exception("stuck, seed " + seed);
             var c = RandomCommand(m, r);
             if (m.Phase == Phase.ReactDown) asked++;
+            if (c is GiveOrder { House: not null }) entered++;
+            if (c is GiveOrder { Order: Order.Run, TargetId: int at } && m.Get(at).House != null) stormed++;
             if (m.Commander != null && c is GiveOrder) extra++;
             if (m.Phase == Phase.ReactAmbush) ambush++;
             if (c is GiveOrder { Order: Order.Run, TargetId: not null }) assaults++;
             Ok(m.Apply(c)); played.Add(c);
             foreach (var u in m.Units.Where(u => u.Alive))
-                if (!m.Field.Inside(u.Pos) || u.Pins < 0 || m.Field.Houses.Any(h => h.Contains(u.Pos))) throw new Exception("bad state, seed " + seed);
+                if (!m.Field.Inside(u.Pos) || u.Pins < 0 || (u.House is int i ? u.Pos != m.Field.Houses[i].Centre || m.Units.Any(x => x != u && x.Alive && x.House == i) : m.Field.Houses.Any(h => h.Contains(u.Pos)))) throw new Exception("bad state, seed " + seed);
         }
         wins[m.Winner ?? 2]++;
+        bombs += m.Log.Count(e => e.Kind == EventKind.Blast); sniped += m.Log.Count(e => e.Text.StartsWith("The sniper"));
         flags += Enumerable.Range(0, 3).Count(i => m.HolderOf(i) != null);
         var again = Match.New(seed);
         foreach (var c in played) Ok(again.Apply(c));
         if (!again.Log.SequenceEqual(m.Log)) throw new Exception("replay differs, seed " + seed);
     }
-    Console.WriteLine($"      Allies {wins[0]}, Germans {wins[1]}, draws {wins[2]}; down prompts {asked}, ambush prompts {ambush}, assaults {assaults}, extra orders {extra}, flags held at the end {flags}");
-    if (flags == 0 || extra == 0 || asked == 0 || ambush == 0 || assaults == 0) throw new Exception("some rules were never exercised");
+    Console.WriteLine($"      Allies {wins[0]}, Germans {wins[1]}, draws {wins[2]}; down prompts {asked}, ambush prompts {ambush}, assaults {assaults}, extra orders {extra}, flags held at the end {flags}, houses entered {entered}, stormed {stormed}, bombs {bombs}, sniper kills {sniped}");
+    if (bombs == 0 || sniped == 0 || entered == 0 || stormed == 0 || flags == 0 || extra == 0 || asked == 0 || ambush == 0 || assaults == 0) throw new Exception("some rules were never exercised");
 });
 
 Console.WriteLine($"\n{passed} passed, {failed} failed");
@@ -313,6 +420,12 @@ static Command RandomCommand(Match m, Random r)
     if (m.Phase == Phase.ChooseShot) return new Shoot(p, enemies.First(e => m.CanTarget(m.Active!, e)).Id);
     if (m.Commander != null && r.Next(4) == 0) return new EndCommand(p);
     var mine = m.Living(p).Where(m.CanOrder).ToList();
+    foreach (var u in mine)
+        for (int h = 0; h < m.Field.Houses.Count; h++)
+        {
+            var go = new GiveOrder(p, u.Id, Order.Run, null, null, h, r.Next(2));
+            if (r.Next(2) == 0 && m.Check(go) == null) return go;
+        }
     for (int i = 0; i < 40; i++)
     {
         var u = mine[r.Next(mine.Count)]; var e = enemies[r.Next(enemies.Count)];

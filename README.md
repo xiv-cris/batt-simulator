@@ -2,6 +2,8 @@
 
 A two-player WWII platoon game for Windows. Players share one computer for now; peer-to-peer play comes later.
 Battles are fought on a 3D map where height affects sight, cover, movement and assaults.
+Each side has two squads, a machine gun, a mortar, a sniper team and a lieutenant.
+Units can enter, defend and storm two-storey houses.
 Hold the flags at the end of each turn to score points; destroying units also scores.
 
 - `rules/`: all game rules, no graphics. Numbers to balance are in `Tuning` and `Weapon` in `Model.cs`.

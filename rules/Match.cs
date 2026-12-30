@@ -1,7 +1,10 @@
 using System.Numerics;
 namespace Hedgerow.Rules;
 
-public record ShotPreview(int Shots, int HitOn, int DamageOn, int SaveOn, Cover Cover, double Casualties, string Modifiers);
+public record ShotPreview(int Shots, int HitOn, int DamageOn, int SaveOn, Cover Cover, double Casualties, string Modifiers, WeaponKind Kind);
+
+/// <summary>A route outdoors from Start to End, then into House if there is one.</summary>
+public record MovePlan(Vector2 Start, Vector2 End, float Cost, int? House, int Floor, string? Error);
 
 /// <summary>
 /// The whole game with no graphics. Players change it only through Apply(command), so the same
@@ -32,7 +35,7 @@ public class Match
     private readonly int[] _startCount = new int[2];
     private readonly HashSet<int> _kept = new();
     private readonly Queue<(int UnitId, Vector2 At)> _ambushes = new();
-    private Vector2 _moveTo;
+    private MovePlan _plan = null!;
     private Unit? _assaulted, _shotTarget;
     private bool _defenderReady, _obeyed;
     private int _extraOrders;
@@ -100,18 +103,20 @@ public class Match
         switch (g.Order)
         {
             case Order.None: return "Choose an order.";
+            case Order.Ambush when u.Kind == UnitKind.Mortar: return "Mortars are too slow to ambush.";
             case Order.Fire: return g.TargetId is int t ? CheckTarget(u, t) : "Choose a target.";
             case Order.Advance:
-                return g.Destination is Vector2 a ? CheckMove(u, a, Tuning.Advance, null) : "Choose where to go.";
+                if (g.TargetId != null) return "Use Run to assault.";
+                return g.Destination != null || g.House != null ? Plan(g).Error : "Choose where to go.";
             case Order.Run:
                 if (g.TargetId is int e)
                 {
                     var enemy = Units.FirstOrDefault(x => x.Id == e);
                     if (enemy is not { Alive: true } || enemy.Owner == u.Owner) return "Choose an enemy to assault.";
-                    if (!Field.CanSee(u.Pos, enemy.Pos)) return "No line of sight to assault.";
-                    return CheckMove(u, ContactPoint(u, enemy), Tuning.Run, enemy);
+                    if (!Field.Sees(u.Spot, enemy.Spot)) return "No line of sight to assault.";
+                    return Plan(g).Error;
                 }
-                return g.Destination is Vector2 r ? CheckMove(u, r, Tuning.Run, null) : "Choose where to go.";
+                return g.Destination != null || g.House != null ? Plan(g).Error : "Choose where to go.";
             default: return null;
         }
     }
@@ -120,30 +125,58 @@ public class Match
     {
         var t = Units.FirstOrDefault(x => x.Id == id);
         if (t is not { Alive: true } || t.Owner == shooter.Owner) return "Choose an enemy unit.";
-        if (Vector2.Distance(shooter.Pos, t.Pos) > shooter.MaxRange) return "Out of range.";
-        return Field.CanSee(shooter.Pos, t.Pos) ? null : "No line of sight.";
+        if (shooter.House != null && shooter.Kind == UnitKind.Mortar) return "A mortar can't fire from inside a house.";
+        float d = Vector2.Distance(shooter.Pos, t.Pos);
+        if (d > shooter.MaxRange) return "Out of range.";
+        var fire = shooter.Firing(d, shooter.Order == Order.Advance);
+        if (!fire.Any()) return $"Too close: the mortar needs {Weapon.Mortar.MinRange:0} m.";
+        if (CanReach(shooter, t.Spot)) return null;
+        return fire.First().Kind == WeaponKind.Mortar ? "No friendly unit can see the target." : "No line of sight.";
     }
 
-    private string? CheckMove(Unit u, Vector2 to, float limit, Unit? assault)
+    /// <summary>Works out the route, cost and legality of a move. Error is null if it is legal.</summary>
+    public MovePlan Plan(GiveOrder g)
     {
-        if (!float.IsFinite(to.X) || !float.IsFinite(to.Y) || !Field.Inside(to)) return "Off the battlefield.";
-        if (Field.HouseBlocks(u.Pos, to)) return "A house is in the way.";
-        float cost = Field.MoveCost(u.Pos, to);
-        if (cost > limit + 0.01f) return $"Too far: needs {cost:0} m of {limit:0} m.";
-        foreach (var o in Units.Where(x => x.Alive && x != u && x != assault))
+        var u = Get(g.UnitId);
+        return Plan(u, g.Destination ?? u.Pos, g.House, g.Floor, g.Order == Order.Run ? Tuning.Run : Tuning.Advance,
+            g.TargetId is int id ? Get(id) : null);
+    }
+
+    private MovePlan Plan(Unit u, Vector2 dest, int? house, int floor, float limit, Unit? assault)
+    {
+        MovePlan Bad(string why) => new(u.Pos, u.Pos, 0, null, 0, why);
+        if (house is int n && (n < 0 || n >= Field.Houses.Count || floor is < 0 or > 1)) return Bad("There is no such house or floor.");
+        if (house != null && house == u.House)
         {
+            if (floor == u.Floor) return Bad("The unit is already there.");
+            return new(u.Pos, u.Pos, Tuning.StairsCost, house, floor, null);
+        }
+        int? into = assault != null ? assault.House : house;
+        var goal = into is int k ? Field.Houses[k].Centre : assault?.Pos ?? dest;
+        if (!float.IsFinite(goal.X) || !float.IsFinite(goal.Y) || !Field.Inside(goal)) return Bad("Off the battlefield.");
+        var from = u.House is int h ? Field.DoorFacing(h, goal) : u.Pos;
+        var to = into is int door ? Field.DoorFacing(door, from) : assault != null ? ContactPoint(from, assault.Pos) : goal;
+        if (Field.HouseBlocks(from, to)) return Bad("A house is in the way.");
+        if (house != null && Units.FirstOrDefault(x => x.Alive && x != u && x.House == house) is { } inside)
+            return Bad(inside.Owner == u.Owner ? "That house is full." : "The enemy holds that house. Use Run on them to storm it.");
+        float cost = Field.MoveCost(from, to) + (u.House != null && u.Floor > 0 ? Tuning.StairsCost : 0) +
+            (into != null ? Tuning.EnterCost : 0) + (house != null && floor > 0 ? Tuning.StairsCost : 0);
+        if (cost > limit + 0.01f) return Bad($"Too far: needs {cost:0} m of {limit:0} m.");
+        foreach (var o in Units.Where(x => x.Alive && x != u && x != assault && x.House == null))
+        {
+            if (o.Owner == u.Owner && into != null) continue;
             float gap = o.Owner == u.Owner
                 ? Vector2.Distance(o.Pos, to)
-                : Battlefield.DistanceTo(o.Pos, new Barrier(u.Pos, Vector2.Distance(u.Pos, to) < 0.01f ? to + new Vector2(0.01f, 0) : to, Cover.None));
-            if (gap < Tuning.Contact - 0.01f) return "Too close to another unit.";
+                : Battlefield.DistanceTo(o.Pos, new Barrier(from, Vector2.Distance(from, to) < 0.01f ? to + new Vector2(0.01f, 0) : to, Cover.None));
+            if (gap < Tuning.Contact - 0.01f) return Bad("Too close to another unit.");
         }
-        return null;
+        return new(from, to, cost, house, floor, null);
     }
 
-    private static Vector2 ContactPoint(Unit u, Unit enemy)
+    private static Vector2 ContactPoint(Vector2 from, Vector2 enemy)
     {
-        float d = Vector2.Distance(u.Pos, enemy.Pos);
-        return d <= Tuning.Contact ? u.Pos : enemy.Pos + (u.Pos - enemy.Pos) / d * Tuning.Contact;
+        float d = Vector2.Distance(from, enemy);
+        return d <= Tuning.Contact ? from : enemy + (from - enemy) / d * Tuning.Contact;
     }
 
     public bool CanTarget(Unit shooter, Unit target) => CheckTarget(shooter, target.Id) == null;
@@ -158,28 +191,63 @@ public class Match
         return Tuning.Morale(u.Quality) + (led ? Tuning.OfficerBonus : 0) - (ignorePins ? 0 : u.Pins);
     }
 
+    /// <summary>Whether the unit could fire at something standing there, given range and sight.</summary>
+    public bool CanReach(Unit s, Spot at)
+    {
+        var fire = s.Firing(Vector2.Distance(s.Pos, at.Pos), s.Order == Order.Advance);
+        if (!fire.Any()) return false;
+        // A mortar fires over obstacles, so any friend can spot for it.
+        return fire.First().Kind == WeaponKind.Mortar
+            ? Living(s.Owner).Any(f => Field.Sees(f.Spot, at))
+            : Field.Sees(s.Spot, at);
+    }
+
     public ShotPreview Preview(Unit s, Unit t, bool moved)
     {
         float d = Vector2.Distance(s.Pos, t.Pos);
-        int shots = s.Firing(d, moved).Sum(w => w.Shots);
-        int hit = 4;
+        var fire = s.Firing(d, moved).ToList();
+        var kind = fire.Count > 0 ? fire[0].Kind : WeaponKind.Normal;
         var notes = new List<string>();
+        int hit = 4;
         void Mod(bool applies, int change, string note) { if (applies) { hit += change; notes.Add(note); } }
-        Mod(d <= Tuning.CloseRange, -1, "+1 close range");
-        Mod(d > Tuning.LongRange, 1, "-1 long range");
-        Mod(t.Men.Count <= Tuning.SmallTarget, 1, "-1 small target");
-        Mod(moved, 1, "-1 moved");
+        var cover = Field.CoverBetween(s.Spot, t.Spot);
+        switch (kind)
+        {
+            case WeaponKind.Mortar:
+                bool sees = Field.Sees(s.Spot, t.Spot);
+                hit = sees ? Tuning.MortarSeen : Tuning.MortarSpotted;
+                if (!sees) notes.Add("spotted by a friend");
+                // Bombs fall behind walls and hedges. Trees and roofs help a little.
+                cover = t.House != null || Field.InWoods(t.Pos) ? Cover.Soft : Cover.None;
+                break;
+            case WeaponKind.Sniper:
+                hit = Tuning.SniperHit;
+                notes.Add("aimed shot");
+                if (cover != Cover.None) cover--;
+                break;
+            default:
+                Mod(d <= Tuning.CloseRange, -1, "+1 close range");
+                Mod(d > Tuning.LongRange, 1, "-1 long range");
+                Mod(t.Men.Count <= Tuning.SmallTarget, 1, "-1 small target");
+                Mod(moved, 1, "-1 moved");
+                break;
+        }
         Mod(s.Pins > 0, 1, "-1 pinned");
         Mod(s.Quality == Quality.Inexperienced, 1, "-1 inexperienced");
         hit = Math.Clamp(hit, 2, 6);
-        int dmg = Tuning.DamageOn(t.Quality);
-        var cover = Field.CoverFrom(s.Pos, t.Pos);
+        // Weapons that fire together all have the same Pen.
+        int dmg = Math.Max(2, Tuning.DamageOn(t.Quality) - (fire.Count > 0 ? fire[0].Pen : 0));
         int save = cover switch { Cover.Hard => 4, Cover.Soft => 5, _ => 7 };
         if (t.Order == Order.Down) save = Math.Min(save - 1, 5);
-        double each = P(hit) * P(dmg) * (1 - P(save));
-        return new(shots, hit, dmg, save, cover, Math.Min(shots * each, t.Men.Count), string.Join(", ", notes));
+        int shots = fire.Sum(w => w.Shots);
+        double hits = shots * P(hit);
+        if (kind == WeaponKind.Mortar) hits *= Enumerable.Range(1, 6).Average(roll => BlastHits(t, roll));
+        return new(shots, hit, dmg, save, cover, Math.Min(hits * P(dmg) * (1 - P(save)), t.Men.Count), string.Join(", ", notes), kind);
         static double P(int on) => Math.Clamp((7 - on) / 6.0, 0, 1);
     }
+
+    private static int BlastHits(Unit t, int roll) =>
+        (t.Men.Count <= Tuning.SmallTarget ? Math.Min(roll, Tuning.MortarSmallHits) : roll) + (t.House != null ? Tuning.MortarHouseHits : 0);
 
     // ---------- Commands ----------
 
@@ -219,10 +287,9 @@ public class Match
         switch (g.Order)
         {
             case Order.Fire: BeginShot(Get(g.TargetId!.Value)); break;
-            case Order.Advance: StartMove(g.Destination!.Value, null); break;
+            case Order.Advance: StartMove(Plan(g), null); break;
             case Order.Run:
-                var enemy = g.TargetId is int t ? Get(t) : null;
-                StartMove(enemy != null ? ContactPoint(u, enemy) : g.Destination!.Value, enemy);
+                StartMove(Plan(g), g.TargetId is int t ? Get(t) : null);
                 break;
             case Order.Rally: u.Pins = 0; Say("All pins removed."); EndActivation(); break;
             default: EndActivation(); break;
@@ -251,7 +318,7 @@ public class Match
         u.Order = Order.Down;
         if (_dice.D6() <= 3)
         {
-            var friend = Living(u.Owner).Where(f => f != u && Vector2.Distance(f.Pos, u.Pos) <= u.MaxRange && Field.CanSee(u.Pos, f.Pos))
+            var friend = Living(u.Owner).Where(f => f != u && Field.Sees(u.Spot, f.Spot) && CanReach(u, f.Spot))
                 .OrderBy(f => Vector2.Distance(f.Pos, u.Pos)).FirstOrDefault();
             if (friend == null) { Say($"{Label(u)} hides."); return; }
             Say($"{Label(u)} fires on its own side!");
@@ -264,8 +331,8 @@ public class Match
         for (float d = Tuning.Run; d > 0; d -= 1)
         {
             var to = Vector2.Clamp(u.Pos + away * d, Vector2.Zero, new(Field.Width, Field.Height));
-            if (CheckMove(u, to, Tuning.Run, null) != null) continue;
-            u.Pos = to;
+            if (Plan(u, to, null, 0, Tuning.Run, null).Error != null) continue;
+            u.Pos = to; u.House = null; u.Floor = 0;
             break;
         }
         Say($"{Label(u)} runs away!");
@@ -273,21 +340,25 @@ public class Match
 
     // ---------- Moving and ambushes ----------
 
-    private void StartMove(Vector2 to, Unit? assault)
+    private void StartMove(MovePlan plan, Unit? assault)
     {
         var u = Active!;
-        _moveTo = to; _assaulted = assault;
+        var to = plan.End;
+        _plan = plan; _assaulted = assault;
+        _ambushes.Clear();
+        if (plan.House != null && plan.House == u.House) { ContinueMove(); return; } // Only using the stairs.
+        // On the way the unit is outdoors, where ambushers can catch it.
+        u.Pos = plan.Start; u.House = null; u.Floor = 0;
         // Judged for the whole charge now, because ambushes stop the mover part-way.
         _defenderReady = assault != null && assault.Order != Order.Down &&
-            (Field.ObstacleCost(u.Pos, assault.Pos) > 0.5f || Field.InWoods(assault.Pos) ||
+            (assault.House != null || Field.ObstacleCost(u.Pos, assault.Pos) > 0.5f || Field.InWoods(assault.Pos) ||
              Field.GroundAt(assault.Pos) - Field.GroundAt(u.Pos) >= Tuning.UphillAssault);
-        _ambushes.Clear();
         var from = u.Pos;
         int steps = Math.Max(1, (int)MathF.Ceiling(Vector2.Distance(from, to)));
         var found = new List<(int Step, int Id)>();
         foreach (var a in Living(1 - u.Owner).Where(x => x.Order == Order.Ambush))
         {
-            bool Sees(Vector2 p) => Vector2.Distance(a.Pos, p) <= a.MaxRange && Field.CanSee(a.Pos, p);
+            bool Sees(Vector2 p) => Vector2.Distance(a.Pos, p) <= a.MaxRange && Field.Sees(a.Spot, new(p));
             // Two chances: when the mover is first seen in the open, and where it stops.
             for (int i = 1; i < steps; i++)
             {
@@ -314,7 +385,9 @@ public class Match
             Reactor = ambusher; Decider = ambusher.Owner; Phase = Phase.ReactAmbush;
             return;
         }
-        u.Pos = _moveTo;
+        u.Pos = _plan.House is int home ? Field.Houses[home].Centre : _plan.End;
+        u.House = _plan.House; u.Floor = _plan.Floor;
+        if (u.House != null) Say($"{Label(u)} is in the house, {(u.Floor > 0 ? "upstairs" : "on the ground floor")}.");
         if (_assaulted != null) { ResolveAssault(u, _assaulted); EndActivation(); }
         else if (u.Order == Order.Advance && Living(1 - u.Owner).Any(e => CanTarget(u, e)))
         {
@@ -366,31 +439,39 @@ public class Match
     private void ResolveShot(Unit s, Unit t, bool moved)
     {
         var p = Preview(s, t, moved);
-        float d = Vector2.Distance(s.Pos, t.Pos);
-        int hits = 0, wounds = 0;
-        foreach (var w in s.Firing(d, moved))
+        float up = Field.StandingAt(s.Spot) - Field.GroundAt(s.Pos), tUp = Field.StandingAt(t.Spot) - Field.GroundAt(t.Pos);
+        bool mortar = p.Kind == WeaponKind.Mortar;
+        int hits = Roll(p.Shots, p.HitOn);
+        if (mortar)
         {
-            int h = Roll(w.Shots, p.HitOn);
-            hits += h;
-            wounds += Roll(h, Math.Max(2, p.DamageOn - w.Pen));
+            if (hits == 0)
+            {
+                Say($"{Label(s)} fires at {t.Name}: the bomb misses.", EventKind.Blast, s.Pos, t.Pos + new Vector2(6, 6), up);
+                return;
+            }
+            hits = BlastHits(t, _dice.D6());
         }
-        int saved = p.SaveOn <= 6 ? Roll(wounds, p.SaveOn) : 0;
+        int wounds = Roll(hits, p.DamageOn), saved = p.SaveOn <= 6 ? Roll(wounds, p.SaveOn) : 0;
         int dead = Math.Min(wounds - saved, t.Men.Count);
-        Say($"{Label(s)} fires at {t.Name}: {p.Shots} shots, {hits} hit, {wounds} wound, {saved} saved. {dead} lost.", EventKind.Shot, s.Pos, t.Pos);
-        if (hits > 0) t.Pins++;
+        Say($"{Label(s)} fires at {t.Name}: {(mortar ? "bomb on target" : p.Shots + (p.Shots == 1 ? " shot" : " shots"))}, {hits} hit, {wounds} wound, {saved} saved. {dead} lost.",
+            mortar ? EventKind.Blast : EventKind.Shot, s.Pos, t.Pos, up, tUp);
+        if (hits > 0) t.Pins += mortar ? Tuning.MortarPins : 1;
         bool heavy = dead > 0 && dead * 2 >= t.Men.Count;
-        Kill(t, dead);
+        Kill(t, dead, p.Kind == WeaponKind.Sniper);
         if (!heavy || !t.Alive) return;
         int need = MoraleOf(t), roll = _dice.D6() + _dice.D6();
         Say($"Heavy losses: {t.Name} rolled {roll}, needed {need} or less.");
         if (roll > need) { Say($"{Label(t)} breaks."); Kill(t, t.Men.Count); }
     }
 
-    private void Kill(Unit u, int count)
+    /// <summary>Removes the least valuable soldiers first, or the most valuable if a sniper chose them.</summary>
+    private void Kill(Unit u, int count, bool chosen = false)
     {
         if (count <= 0 || !u.Alive) return;
+        count = Math.Min(count, u.Men.Count);
         u.Men.Sort((a, b) => a.Priority.CompareTo(b.Priority));
-        u.Men.RemoveRange(0, Math.Min(count, u.Men.Count));
+        if (chosen) Say($"The sniper picks off the {u.Men[^1].Name.ToLower()} carrier.");
+        u.Men.RemoveRange(chosen ? u.Men.Count - count : 0, count);
         if (!u.Alive) Say($"{Label(u)} is destroyed!", EventKind.Destroyed, u.Pos, u.Pos);
     }
 
@@ -409,7 +490,7 @@ public class Match
             if (byA > byD) Kill(d, d.Men.Count);
             else if (byD > byA) Kill(a, a.Men.Count);
         }
-        if (a.Alive && !d.Alive) a.Pos = d.Pos;
+        if (a.Alive && !d.Alive) { a.Pos = d.Pos; a.House = d.House; a.Floor = 0; }
 
         int Strikes(Unit from, Unit to) =>
             Roll(from.Men.Sum(w => w == Weapon.Smg ? 2 : 1), Tuning.DamageOn(to.Quality));
@@ -494,6 +575,6 @@ public class Match
         Say((Winner is int w ? $"The {Sides[w]} win{why}." : "A draw.") + $" Points: Allies {a}, Germans {b}.");
     }
 
-    private void Say(string text, EventKind kind = EventKind.Info, Vector2 from = default, Vector2 to = default) =>
-        Log.Add(new(kind, text, from, to));
+    private void Say(string text, EventKind kind = EventKind.Info, Vector2 from = default, Vector2 to = default,
+        float fromUp = 0, float toUp = 0) => Log.Add(new(kind, text, from, to, fromUp, toUp));
 }

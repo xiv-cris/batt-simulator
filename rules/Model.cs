@@ -3,19 +3,23 @@ namespace Hedgerow.Rules;
 
 public enum Order { None, Fire, Advance, Run, Ambush, Rally, Down }
 public enum Quality { Inexperienced, Regular, Veteran }
-public enum UnitKind { Squad, MachineGun, Officer }
+public enum UnitKind { Squad, MachineGun, Officer, Mortar, Sniper }
+public enum WeaponKind { Normal, Mortar, Sniper }
 public enum Cover { None, Soft, Hard }
 public enum Phase { ChooseOrder, ChooseShot, ReactDown, ReactAmbush, KeepOrders, Over }
 
 /// <summary>Priority: casualties are taken from the lowest priority first.
 /// SetUp weapons cannot fire on an Advance.</summary>
-public record Weapon(string Name, float Range, int Shots, int Pen, int Priority, bool SetUp = false)
+public record Weapon(string Name, float Range, int Shots, int Pen, int Priority, bool SetUp = false,
+    WeaponKind Kind = WeaponKind.Normal, float MinRange = 0)
 {
     public static readonly Weapon Pistol = new("Pistol", 15, 1, 0, 0);
     public static readonly Weapon Rifle = new("Rifle", 60, 1, 0, 1);
     public static readonly Weapon Smg = new("Submachine gun", 25, 2, 0, 2);
     public static readonly Weapon Lmg = new("Light machine gun", 80, 5, 0, 3);
     public static readonly Weapon Mmg = new("Medium machine gun", 90, 7, 0, 4, SetUp: true);
+    public static readonly Weapon Mortar = new("Mortar", 120, 1, 0, 5, SetUp: true, WeaponKind.Mortar, MinRange: 25);
+    public static readonly Weapon SniperRifle = new("Sniper rifle", 100, 1, 1, 5, SetUp: true, WeaponKind.Sniper);
 }
 
 public class Unit
@@ -28,18 +32,35 @@ public class Unit
     /// <summary>One entry per living soldier.</summary>
     public List<Weapon> Men { get; init; } = new();
     public Vector2 Pos { get; set; }
+    /// <summary>The house the unit is inside, or null outdoors. Inside, Pos is the middle of the house.</summary>
+    public int? House { get; set; }
+    /// <summary>0 for the ground floor, 1 for upstairs.</summary>
+    public int Floor { get; set; }
+    public Spot Spot => new(Pos, House, Floor);
     public Order Order { get; set; }
     public int Pins { get; set; }
     public bool Alive => Men.Count > 0;
-    /// <summary>The weapons that can fire at this distance.</summary>
-    public IEnumerable<Weapon> Firing(float distance, bool moved) => Men.Where(w => w.Range >= distance && !(moved && w.SetUp));
+    /// <summary>Weapons that can be used at all. SetUp weapons need a unit that stood still, and mortars need open sky.</summary>
+    public IEnumerable<Weapon> Usable(bool moved) =>
+        Men.Where(w => !(moved && w.SetUp) && !(w.Kind == WeaponKind.Mortar && House != null));
+    /// <summary>The weapons that fire at this distance. A mortar or sniper fires alone while its crew assists.</summary>
+    public IEnumerable<Weapon> Firing(float distance, bool moved)
+    {
+        var ready = Usable(moved).Where(w => w.Range >= distance && w.MinRange <= distance).ToList();
+        var special = ready.FirstOrDefault(w => w.Kind != WeaponKind.Normal);
+        return special != null ? new[] { special } : ready;
+    }
     /// <summary>Longest reach right now, which is shorter for a machine gun team that has advanced.</summary>
-    public float MaxRange => Firing(0, Order == Order.Advance).Select(w => w.Range).DefaultIfEmpty(0).Max();
+    public float MaxRange => Usable(Order == Order.Advance).Select(w => w.Range).DefaultIfEmpty(0).Max();
 }
+
+/// <summary>A place a unit can see or be seen from, which may be inside a house.</summary>
+public readonly record struct Spot(Vector2 Pos, int? House = null, int Floor = 0);
 
 public record Area(float X, float Y, float W, float H)
 {
     public bool Contains(Vector2 p) => p.X >= X && p.X <= X + W && p.Y >= Y && p.Y <= Y + H;
+    public Vector2 Centre => new(X + W / 2, Y + H / 2);
 }
 
 /// <summary>A hedge (soft cover) or stone wall (hard cover).</summary>
@@ -118,13 +139,28 @@ public class Battlefield
 
     /// <summary>The height of a house's roof ridge.</summary>
     public float RoofOf(Area house) =>
-        GroundAt(new(house.X + house.W / 2, house.Y + house.H / 2)) + Tuning.HouseHeight;
+        GroundAt(house.Centre) + Tuning.HouseHeight;
+
+    /// <summary>The point just outside a house that is nearest to p: where a unit goes in or out.</summary>
+    public Vector2 DoorFacing(int house, Vector2 p)
+    {
+        const float gap = 0.05f;
+        var h = Houses[house];
+        return Vector2.Clamp(p, new(h.X - gap, h.Y - gap), new(h.X + h.W + gap, h.Y + h.H + gap));
+    }
+
+    /// <summary>Height of the floor or ground a unit stands on.</summary>
+    public float StandingAt(Spot s) => GroundAt(s.Pos) + (s.House != null ? s.Floor * Tuning.FloorHeight : 0);
 
     /// <summary>Follows a straight line between the two units' eyes and checks what it passes through.</summary>
-    public bool CanSee(Vector2 a, Vector2 b)
+    public bool CanSee(Vector2 a, Vector2 b) => Sees(new(a), new(b));
+
+    public bool Sees(Spot from, Spot to)
     {
-        float za = GroundAt(a) + Tuning.EyeHeight, zb = GroundAt(b) + Tuning.EyeHeight;
-        foreach (var h in Houses)
+        Vector2 a = from.Pos, b = to.Pos;
+        float za = StandingAt(from) + Tuning.EyeHeight, zb = StandingAt(to) + Tuning.EyeHeight;
+        // Soldiers see out of, and are seen through, the windows of their own house.
+        foreach (var h in Houses.Where((_, i) => i != from.House && i != to.House))
             if (Span(a, b, h) is var (t0, t1) && (t1 - t0) * Vector2.Distance(a, b) > 0.01f &&
                 MathF.Min(za + (zb - za) * t0, za + (zb - za) * t1) < RoofOf(h)) return false;
         int steps = Math.Max(1, (int)MathF.Ceiling(Vector2.Distance(a, b)));
@@ -162,13 +198,17 @@ public class Battlefield
     public float MoveCost(Vector2 a, Vector2 b) =>
         Vector2.Distance(a, b) + ObstacleCost(a, b) + Tuning.ClimbCost * Climb(a, b);
 
-    public bool HighGround(Vector2 shooter, Vector2 target) =>
-        GroundAt(shooter) - GroundAt(target) >= Tuning.HighGround;
+    public bool HighGround(Spot shooter, Spot target) =>
+        StandingAt(shooter) - StandingAt(target) >= Tuning.HighGround;
 
-    public Cover CoverFrom(Vector2 shooter, Vector2 target)
+    public Cover CoverFrom(Vector2 shooter, Vector2 target) => CoverBetween(new(shooter), new(target));
+
+    public Cover CoverBetween(Spot from, Spot to)
     {
+        if (to.House != null) return Cover.Hard;
+        Vector2 shooter = from.Pos, target = to.Pos;
         var best = InWoods(target) ? Cover.Soft : Cover.None;
-        bool above = HighGround(shooter, target);
+        bool above = HighGround(from, to);
         foreach (var b in Barriers)
         {
             // Firing down over a wall or hedge makes it one step less useful.
@@ -190,12 +230,19 @@ public static class Tuning
     public const float LongRange = 45;
     /// <summary>Units with this many soldiers or fewer are harder to hit.</summary>
     public const int SmallTarget = 3;
+    /// <summary>A mortar lands on these rolls: when its own team sees the target, or only a friend does.</summary>
+    public const int MortarSeen = 4, MortarSpotted = 5;
+    /// <summary>Pins from a bomb, extra hits inside a house, and the most hits a small target can take.</summary>
+    public const int MortarPins = 2, MortarHouseHits = 2, MortarSmallHits = 3;
+    public const int SniperHit = 3;
     public const float Contact = 5;
     public const float CoverReach = 6;
     public const float WoodsSight = 12;
     public const float BarrierCost = 5;
-    public const float EyeHeight = 1.5f, HouseHeight = 7, TreeHeight = 9;
+    public const float EyeHeight = 1.5f, HouseHeight = 9, FloorHeight = 4, TreeHeight = 9;
     public const float ClimbCost = 1;
+    /// <summary>Extra movement to go into a house, and to go up or down its stairs.</summary>
+    public const float EnterCost = 5, StairsCost = 5;
     /// <summary>How much higher a shooter must be to weaken wall and hedge cover.</summary>
     public const float HighGround = 4;
     /// <summary>How much higher a defender must be to strike first.</summary>
@@ -222,7 +269,7 @@ public class SeededDice : IDice
 }
 
 public abstract record Command(int Player);
-public record GiveOrder(int Player, int UnitId, Order Order, Vector2? Destination = null, int? TargetId = null) : Command(Player);
+public record GiveOrder(int Player, int UnitId, Order Order, Vector2? Destination = null, int? TargetId = null, int? House = null, int Floor = 0) : Command(Player);
 /// <summary>The shot after an Advance. No target means hold fire.</summary>
 public record Shoot(int Player, int? TargetId) : Command(Player);
 public record React(int Player, bool Yes) : Command(Player);
@@ -230,5 +277,5 @@ public record React(int Player, bool Yes) : Command(Player);
 public record EndCommand(int Player) : Command(Player);
 public record KeepOrders(int Player, IReadOnlyList<int> UnitIds) : Command(Player);
 
-public enum EventKind { Info, Shot, Destroyed }
-public record GameEvent(EventKind Kind, string Text, Vector2 From = default, Vector2 To = default);
+public enum EventKind { Info, Shot, Blast, Destroyed }
+public record GameEvent(EventKind Kind, string Text, Vector2 From = default, Vector2 To = default, float FromUp = 0, float ToUp = 0);
