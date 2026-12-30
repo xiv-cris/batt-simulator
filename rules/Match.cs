@@ -20,6 +20,8 @@ public class Match
     public Unit? Active { get; private set; }
     /// <summary>The unit being asked to react.</summary>
     public Unit? Reactor { get; private set; }
+    /// <summary>The officer now handing out extra orders, if any.</summary>
+    public Unit? Commander { get; private set; }
     /// <summary>0 or 1, or null for a draw. Only meaningful when Phase is Over.</summary>
     public int? Winner { get; private set; }
     public List<GameEvent> Log { get; } = new();
@@ -30,7 +32,8 @@ public class Match
     private readonly Queue<(int UnitId, Vector2 At)> _ambushes = new();
     private Vector2 _moveTo;
     private Unit? _assaulted, _shotTarget;
-    private bool _defenderReady;
+    private bool _defenderReady, _obeyed;
+    private int _extraOrders;
 
     public Match(Battlefield field, List<Unit> units, IDice dice)
     {
@@ -63,6 +66,7 @@ public class Match
         switch (c)
         {
             case GiveOrder g when Phase == Phase.ChooseOrder: return CheckOrder(g);
+            case EndCommand when Phase == Phase.ChooseOrder && Commander != null: return null;
             case Shoot s when Phase == Phase.ChooseShot:
                 return s.TargetId is int id ? CheckTarget(Active!, id) : null;
             case React when Phase is Phase.ReactDown or Phase.ReactAmbush: return null;
@@ -72,11 +76,19 @@ public class Match
         }
     }
 
+    /// <summary>Whether this unit may be given an order right now.</summary>
+    public bool CanOrder(Unit u) => Phase == Phase.ChooseOrder && u.Alive && u.Owner == Decider && u.Order == Order.None &&
+        (Commander == null || InCommand(Commander, u));
+
+    private static bool InCommand(Unit officer, Unit u) => u != officer && u.Owner == officer.Owner &&
+        Vector2.Distance(officer.Pos, u.Pos) <= Tuning.OfficerRadius;
+
     private string? CheckOrder(GiveOrder g)
     {
         var u = Units.FirstOrDefault(x => x.Id == g.UnitId);
         if (u is not { Alive: true } || u.Owner != g.Player) return "Choose one of your own units.";
         if (u.Order != Order.None) return "That unit already has an order this turn.";
+        if (!CanOrder(u)) return $"Too far from the {Commander!.Name}: must be within {Tuning.OfficerRadius:0} m.";
         switch (g.Order)
         {
             case Order.None: return "Choose an order.";
@@ -172,6 +184,11 @@ public class Match
                 break;
             case React r when Phase == Phase.ReactDown: ReactDown(r.Yes); break;
             case React r: ReactAmbush(r.Yes); break;
+            case EndCommand:
+                Say($"{Label(Commander!)} gives no extra order.");
+                Commander = null;
+                DrawDie();
+                break;
             case KeepOrders k:
                 foreach (var i in k.UnitIds) _kept.Add(i);
                 AskKeep(Decider + 1);
@@ -185,7 +202,8 @@ public class Match
         var u = Active = Get(g.UnitId);
         u.Order = g.Order;
         Say($"{Label(u)}: {g.Order}.");
-        if ((u.Pins > 0 || g.Order == Order.Rally) && !OrderTest(u, g.Order == Order.Rally)) { EndActivation(); return; }
+        _obeyed = (u.Pins == 0 && g.Order != Order.Rally) || OrderTest(u, g.Order == Order.Rally);
+        if (!_obeyed) { EndActivation(); return; }
         switch (g.Order)
         {
             case Order.Fire: BeginShot(Get(g.TargetId!.Value)); break;
@@ -249,7 +267,8 @@ public class Match
         _moveTo = to; _assaulted = assault;
         // Judged for the whole charge now, because ambushes stop the mover part-way.
         _defenderReady = assault != null && assault.Order != Order.Down &&
-            (Field.MoveCost(u.Pos, assault.Pos) > Vector2.Distance(u.Pos, assault.Pos) + 0.5f || Field.InWoods(assault.Pos));
+            (Field.ObstacleCost(u.Pos, assault.Pos) > 0.5f || Field.InWoods(assault.Pos) ||
+             Field.GroundAt(assault.Pos) - Field.GroundAt(u.Pos) >= Tuning.UphillAssault);
         _ambushes.Clear();
         var from = u.Pos;
         int steps = Math.Max(1, (int)MathF.Ceiling(Vector2.Distance(from, to)));
@@ -397,8 +416,23 @@ public class Match
 
     private void EndActivation()
     {
+        var acted = Active!;
         Active = Reactor = _assaulted = _shotTarget = null;
-        if (!Living(0).Any() || !Living(1).Any()) Finish(); else DrawDie();
+        if (!Living(0).Any() || !Living(1).Any()) { Finish(); return; }
+        if (Commander != null) _extraOrders--;
+        else if (acted is { Kind: UnitKind.Officer, Alive: true } && _obeyed && acted.Order != Order.Down)
+        {
+            Commander = acted;
+            _extraOrders = Tuning.ExtraOrders;
+        }
+        if (Commander is { Alive: true } c && _extraOrders > 0 && Living(c.Owner).Any(u => u.Order == Order.None && InCommand(c, u)))
+        {
+            Decider = c.Owner; Phase = Phase.ChooseOrder;
+            Say($"{Label(c)} may order a nearby unit to act now.");
+            return;
+        }
+        Commander = null;
+        DrawDie();
     }
 
     private void EndTurn()
@@ -425,6 +459,7 @@ public class Match
     private void Finish()
     {
         Phase = Phase.Over;
+        Commander = null;
         int a = Lost(0), b = Lost(1);
         Winner = a == b ? null : a < b ? 0 : 1;
         Say(Winner is int w ? $"The {Sides[w]} win. Units lost: Allies {a}, Germans {b}." : $"A draw. Each side lost {a}.");

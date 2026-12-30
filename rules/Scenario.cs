@@ -13,6 +13,8 @@ public static class Scenario
             f.Barriers.Add(new(new(x1, y1), new(x2, y2), c));
             f.Barriers.Add(new(new(180 - x1, 120 - y1), new(180 - x2, 120 - y2), c));
         }
+        f.Hills.Add(new(new(68, 92), 10, 25, 8));
+        f.Hills.Add(new(new(112, 28), 10, 25, 8));
         f.Roads.Add(new(0, 57, 180, 6));
         f.Roads.Add(new(87, 0, 6, 120));
         Both(f.Woods, new(48, 8, 24, 24));

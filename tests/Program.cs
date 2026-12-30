@@ -1,5 +1,6 @@
 using System.Numerics;
 using Hedgerow.Rules;
+using V = System.Numerics.Vector2;
 
 int passed = 0, failed = 0;
 void Test(string name, Action body)
@@ -150,9 +151,83 @@ Test("Keeping Down clears pins and leaves the bag", () =>
     Ok(m.Apply(new KeepOrders(0, new[] { 0 })));
     Eq(2, m.Turn); Eq(0, m.Get(0).Pins); Eq(0, m.DiceInBag(0)); Eq(1, m.DiceInBag(1));
 });
+Test("Hills block sight, and high ground sees over a house", () =>
+{
+    var f = new Battlefield { Hills = { new(new(50, 50), 10, 20, 8) } };
+    Eq(false, f.CanSee(new(20, 50), new(80, 50)), "through the hill");
+    Eq(true, f.CanSee(new(50, 50), new(120, 50)), "from the top");
+    Eq(false, f.CanSee(new(50, 50), new(72, 50)), "dead ground at the foot");
+    f.Houses.Add(new(90, 45, 5, 10));
+    Eq(false, f.CanSee(new(75, 50), new(170, 50)), "house blocks on the flat");
+    f.Hills[0] = new(new(50, 50), 10, 20, 30);
+    Eq(true, f.CanSee(new(58, 50), new(170, 50)), "over the roof");
+});
+Test("Climbing costs movement, going down is free", () =>
+{
+    var f = new Battlefield { Hills = { new(new(50, 50), 10, 20, 8) } };
+    Eq(28f, MathF.Round(f.MoveCost(new(30, 50), new(50, 50)), 2), "up");
+    Eq(20f, MathF.Round(f.MoveCost(new(50, 50), new(30, 50)), 2), "down");
+});
+Test("Firing from high ground weakens walls and hedges, not woods", () =>
+{
+    var f = new Battlefield { Hills = { new(new(20, 10), 5, 10, 8) }, Barriers = { new(new(48, 0), new(48, 20), Cover.Hard), new(new(68, 0), new(68, 20), Cover.Soft) }, Woods = { new(100, 0, 20, 20) } };
+    Eq(Cover.Soft, f.CoverFrom(new(20, 10), new(50, 10)), "wall");
+    Eq(Cover.None, f.CoverFrom(new(20, 10), new(70, 10)), "hedge");
+    Eq(Cover.Soft, f.CoverFrom(new(20, 10), new(105, 10)), "woods");
+    Eq(Cover.Hard, f.CoverFrom(new(35, 10), new(50, 10)), "level ground");
+});
+Test("Assault uphill: defenders strike first", () =>
+{
+    var f = new Battlefield { Hills = { new(new(30, 10), 6, 14, 8) } };
+    var m = M(new FakeDice(4, 4), f, U(0, 0, 12, 10, 2), U(1, 1, 25, 10, 2));
+    Ok(m.Apply(new GiveOrder(0, 0, Order.Run, null, 1)));
+    Eq(false, m.Get(0).Alive); Eq(2, m.Get(1).Men.Count);
+});
+Test("The map is fair: sight works both ways and both sides match", () =>
+{
+    var (f, _) = Scenario.Crossroads(); var r = new Random(1);
+    V P() => new(r.NextSingle() * 180, r.NextSingle() * 120);
+    V Flip(V p) => new(180 - p.X, 120 - p.Y);
+    int sightDiff = 0, sideDiff = 0; const int n = 20000;
+    for (int i = 0; i < n; i++)
+    {
+        V a = P(), b = P();
+        if (f.CanSee(a, b) != f.CanSee(b, a)) sightDiff++;
+        if (f.CanSee(a, b) != f.CanSee(Flip(a), Flip(b)) || MathF.Abs(f.GroundAt(a) - f.GroundAt(Flip(a))) > 0.001f) sideDiff++;
+    }
+    // Rounding may flip a sight line that exactly grazes an edge.
+    if (sightDiff > n / 1000 || sideDiff > n / 1000) throw new Exception($"one-way sight {sightDiff}, uneven sides {sideDiff}");
+});
+Test("Officer: one nearby unit may act next, then a die is drawn", () =>
+{
+    var m = M(new FakeDice { Draws = new(new[] { 0, 99 }) }, null, U(0, 0, 10, 10, 2, UnitKind.Officer), U(2, 0, 30, 10), U(3, 0, 20, 20), U(4, 0, 60, 10), U(1, 1, 170, 110));
+    // Measured after the officer moves: U2 comes into reach, U4 stays out of it.
+    Ok(m.Apply(new GiveOrder(0, 0, Order.Advance, new(16, 10))));
+    Eq<Unit?>(m.Get(0), m.Commander); Eq(0, m.Decider); Eq(true, m.CanOrder(m.Get(2))); Eq(false, m.CanOrder(m.Get(4)));
+    if (m.Apply(new GiveOrder(0, 4, Order.Ambush)) == null) throw new Exception("ordered a distant unit");
+    Ok(m.Apply(new GiveOrder(0, 2, Order.Ambush)));
+    Eq<Unit?>(null, m.Commander); Eq(1, m.Decider, "next die"); Eq(2, m.DiceInBag(0));
+});
+Test("Officer: the extra order can be declined, but only when offered", () =>
+{
+    var m = M(new FakeDice { Draws = new(new[] { 0, 99 }) }, null, U(0, 0, 10, 10, 2, UnitKind.Officer), U(2, 0, 20, 10), U(1, 1, 170, 110));
+    if (m.Apply(new EndCommand(0)) == null) throw new Exception("declined with no offer");
+    Ok(m.Apply(new GiveOrder(0, 0, Order.Ambush))); Ok(m.Apply(new EndCommand(0)));
+    Eq(1, m.Decider); Eq(Order.None, m.Get(2).Order);
+});
+Test("Officer: no extra order after going Down, failing or panicking", () =>
+{
+    foreach (var (pins, order, dice) in new[] { (0, Order.Down, new int[0]), (3, Order.Ambush, new[] { 5, 5 }), (1, Order.Ambush, new[] { 6, 6, 1, 1, 1 }) })
+    {
+        var m = M(new FakeDice(dice), null, U(0, 0, 10, 10, 2, UnitKind.Officer), U(2, 0, 20, 10), U(1, 1, 170, 110));
+        m.Get(0).Pins = pins;
+        Ok(m.Apply(new GiveOrder(0, 0, order)));
+        Eq<Unit?>(null, m.Commander, $"{order} with {pins} pins");
+    }
+});
 Test("2000 random full matches finish, stay valid and replay exactly", () =>
 {
-    int[] wins = new int[3]; int asked = 0, ambush = 0, assaults = 0;
+    int[] wins = new int[3]; int extra = 0, asked = 0, ambush = 0, assaults = 0;
     for (int seed = 0; seed < 2000; seed++)
     {
         var r = new Random(seed); var m = Match.New(seed); var played = new List<Command>();
@@ -161,6 +236,7 @@ Test("2000 random full matches finish, stay valid and replay exactly", () =>
             if (played.Count > 500) throw new Exception("stuck, seed " + seed);
             var c = RandomCommand(m, r);
             if (m.Phase == Phase.ReactDown) asked++;
+            if (m.Commander != null && c is GiveOrder) extra++;
             if (m.Phase == Phase.ReactAmbush) ambush++;
             if (c is GiveOrder { Order: Order.Run, TargetId: not null }) assaults++;
             Ok(m.Apply(c)); played.Add(c);
@@ -172,8 +248,8 @@ Test("2000 random full matches finish, stay valid and replay exactly", () =>
         foreach (var c in played) Ok(again.Apply(c));
         if (!again.Log.SequenceEqual(m.Log)) throw new Exception("replay differs, seed " + seed);
     }
-    Console.WriteLine($"      Allies {wins[0]}, Germans {wins[1]}, draws {wins[2]}; down prompts {asked}, ambush prompts {ambush}, assaults {assaults}");
-    if (asked == 0 || ambush == 0 || assaults == 0) throw new Exception("some rules were never exercised");
+    Console.WriteLine($"      Allies {wins[0]}, Germans {wins[1]}, draws {wins[2]}; down prompts {asked}, ambush prompts {ambush}, assaults {assaults}, extra orders {extra}");
+    if (extra == 0 || asked == 0 || ambush == 0 || assaults == 0) throw new Exception("some rules were never exercised");
 });
 
 Console.WriteLine($"\n{passed} passed, {failed} failed");
@@ -186,7 +262,8 @@ static Command RandomCommand(Match m, Random r)
     if (m.Phase == Phase.KeepOrders) return new KeepOrders(p, m.Keepable(p).Where(_ => r.Next(2) == 0).Select(u => u.Id).ToArray());
     var enemies = m.Living(1 - p).ToList();
     if (m.Phase == Phase.ChooseShot) return new Shoot(p, enemies.First(e => m.CanTarget(m.Active!, e)).Id);
-    var mine = m.Living(p).Where(u => u.Order == Order.None).ToList();
+    if (m.Commander != null && r.Next(4) == 0) return new EndCommand(p);
+    var mine = m.Living(p).Where(m.CanOrder).ToList();
     for (int i = 0; i < 40; i++)
     {
         var u = mine[r.Next(mine.Count)]; var e = enemies[r.Next(enemies.Count)];

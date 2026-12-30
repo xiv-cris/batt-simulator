@@ -46,70 +46,134 @@ public partial class UiTest : Node
         GetViewport().GetTexture().GetImage().SavePng($"{Dir}/{++_shots:00}_{name}.png");
     }
 
+    private async Task Hover(Vector2 at)
+    {
+        var p = GetViewport().GetFinalTransform() * at;
+        Input.ParseInputEvent(new InputEventMouseMotion { Position = p, GlobalPosition = p });
+        await Frames(2);
+    }
+
+    private readonly System.Collections.Generic.HashSet<string> _seen = new();
+    private async Task SnapOnce(string name) { if (_seen.Add(name)) await Snap(name); }
+
+    private async Task Settle()
+    {
+        // Units glide to their new place; wait so clicks land on them.
+        for (int i = 0; i < 600 && Game.Match.Units.Any(u => u.Alive && Game.ToScreen(u.Pos).DistanceTo(Game.CounterOf(u)) > 200); i++) await Frames(1);
+        await ToSignal(GetTree().CreateTimer(0.25), SceneTreeTimer.SignalName.Timeout);
+    }
+
+    private async Task Tap(Key key, float seconds)
+    {
+        foreach (bool down in new[] { true, false })
+        {
+            Input.ParseInputEvent(new InputEventKey { Keycode = key, PhysicalKeycode = key, Pressed = down });
+            await ToSignal(GetTree().CreateTimer(seconds), SceneTreeTimer.SignalName.Timeout);
+        }
+    }
+
     private async Task Play()
     {
         await Frames(10);
-        Game.NewGame(7);
         var r = new Random(3);
-        bool aimed = false, reacted = false, kept = false, middle = false;
-        await Snap("start");
-        for (int step = 0; Game.Match.Phase != Phase.Over; step++)
+        var done = new System.Collections.Generic.HashSet<string>();
+        for (int battle = 0; battle < 4; battle++)
         {
-            if (step > 600) throw new Exception("battle did not finish");
-            var m = Game.Match;
-            int before = m.Log.Count;
-            var phase = m.Phase;
-            if (phase is Phase.ReactDown or Phase.ReactAmbush)
+            Game.NewGame(7 + battle);
+            await SnapOnce("start");
+            if (battle == 0)
             {
-                if (!reacted) { reacted = true; await Snap("reaction"); }
-                await Press(phase == Phase.ReactDown ? (r.Next(2) == 0 ? "Go Down" : "Stay up") : "Fire");
+                await Tap(Key.E, 0.4f); await Tap(Key.W, 0.2f); await Snap("rotated");
+                await Tap(Key.T, 0.05f); await Snap("above");
+                await Tap(Key.Home, 0.05f);
             }
-            else if (phase == Phase.KeepOrders)
+            for (int step = 0; Game.Match.Phase != Phase.Over; step++)
             {
-                if (!kept) { kept = true; await Snap("keep"); }
-                await Press("Continue");
-            }
-            else if (phase == Phase.ChooseShot)
-                await Click(Main.ToScreen(m.Living(1 - m.Decider).First(e => m.CanTarget(m.Active!, e)).Pos));
-            else
-            {
-                if (m.Turn == 4 && !middle) { middle = true; await Snap("turn4"); }
-                var mine = m.Living(m.Decider).Where(u => u.Order == Order.None).ToList();
-                var u = mine[r.Next(mine.Count)];
-                await Click(Main.ToScreen(u.Pos));
-                var target = m.Living(1 - m.Decider).FirstOrDefault(e => m.CanTarget(u, e));
-                if (target != null)
+                if (step > 600) throw new Exception("battle did not finish");
+                await Settle();
+                var m = Game.Match;
+                int before = m.Log.Count;
+                var phase = m.Phase;
+                if (phase is Phase.ReactDown or Phase.ReactAmbush)
                 {
-                    await Press("Fire");
-                    if (!aimed)
-                    {
-                        aimed = true;
-                        var p = GetViewport().GetFinalTransform() * Main.ToScreen(target.Pos);
-                        Input.ParseInputEvent(new InputEventMouseMotion { Position = p, GlobalPosition = p });
-                        await Snap("aim");
-                    }
-                    await Click(Main.ToScreen(target.Pos));
+                    await SnapOnce(phase.ToString()); done.Add(phase.ToString());
+                    await Press(phase == Phase.ReactDown ? (r.Next(2) == 0 ? "Go Down" : "Stay up") : "Fire");
+                    continue;
                 }
-                else
+                if (phase == Phase.KeepOrders)
                 {
-                    var foe = m.Living(1 - m.Decider).OrderBy(e => V.Distance(e.Pos, u.Pos)).First();
-                    V? to = null;
-                    for (int i = 0; i < 60 && to == null; i++)
-                    {
-                        float a = MathF.Atan2(foe.Pos.Y - u.Pos.Y, foe.Pos.X - u.Pos.X) + (float)(r.NextDouble() - 0.5) * i / 15f;
-                        var p = u.Pos + (14 - i * 0.15f) * new V(MathF.Cos(a), MathF.Sin(a));
-                        if (m.Check(new GiveOrder(m.Decider, u.Id, Order.Advance, p)) == null) to = p;
-                    }
-                    if (to is V dest) { await Press("Advance"); await Click(Main.ToScreen(dest)); }
-                    else await Press("Ambush");
+                    var box = Game.VisibleButtons.OfType<CheckBox>().First();
+                    var kept = m.Keepable(m.Decider).First();
+                    int turn = m.Turn;
+                    await Click(box.GetGlobalRect().Position + new Vector2(12, box.Size.Y / 2));
+                    if (!box.ButtonPressed) throw new Exception("test click missed the tick box (was the window touched?)");
+                    await SnapOnce("keep");
+                    await Press("Continue");
+                    if (m.Turn > turn && kept.Order == Order.None) throw new Exception($"a kept order was lost: {m.Label(kept)}, turn {turn} to {m.Turn}\n" + string.Join("\n", m.Log.TakeLast(8).Select(e => e.Text)));
+                    done.Add("Keep");
+                    continue;
                 }
+                if (phase == Phase.ChooseShot)
+                    await Click(Game.CounterOf(m.Living(1 - m.Decider).First(e => m.CanTarget(m.Active!, e))));
+                else await GiveOne(m, r, done);
+                if (m.Log.Count == before && m.Phase == phase) throw new Exception($"click had no effect at step {step} in {phase}");
             }
-            if (m.Log.Count == before && m.Phase == phase && phase != Phase.KeepOrders && phase != Phase.ReactDown && phase != Phase.ReactAmbush)
-                throw new Exception($"click had no effect at step {step} in {phase}");
+            await SnapOnce("over");
+            await Press("New battle");
+            if (Game.Match.Turn != 1 || Game.Match.Phase != Phase.ChooseOrder) throw new Exception("new battle did not start");
         }
-        await Snap("over");
-        await Press("New battle");
-        if (Game.Match.Turn != 1 || Game.Match.Phase != Phase.ChooseOrder) throw new Exception("new battle did not start");
+        GD.Print("Used by mouse: " + string.Join(", ", done.Order()));
+        foreach (var need in new[] { "Fire", "Advance", "Run", "Ambush", "Rally", "Down", "Assault", "Keep", "ReactDown", "ReactAmbush", "Extra", "Declined" })
+            if (!done.Contains(need)) throw new Exception("never used: " + need);
         GD.Print("UITEST PASSED");
+    }
+
+    private async Task GiveOne(Match m, Random r, System.Collections.Generic.HashSet<string> done)
+    {
+        int p = m.Decider;
+        if (m.Commander != null)
+        {
+            await SnapOnce("extra");
+            if (done.Contains("Extra") && r.Next(4) == 0) { await Press("No extra order"); done.Add("Declined"); return; }
+            done.Add("Extra");
+        }
+        var mine = m.Living(p).Where(m.CanOrder).ToList();
+        var foes = m.Living(1 - p).ToList();
+        var pair = (from a in mine from b in foes where m.Check(new GiveOrder(p, a.Id, Order.Run, null, b.Id)) == null select (a, b)).FirstOrDefault();
+        var u = pair.a ?? mine[r.Next(mine.Count)];
+        await Click(Game.CounterOf(u));
+        if (pair.a != null)
+        {
+            await Press("Run"); await Hover(Game.CounterOf(pair.b)); await SnapOnce("assault");
+            await Click(Game.CounterOf(pair.b)); done.Add("Assault");
+            return;
+        }
+        if (u.Pins > 1 || (u.Pins > 0 && !done.Contains("Rally"))) { await Press("Rally"); done.Add("Rally"); return; }
+        int roll = r.Next(10);
+        if (roll == 0) { await Press("Down"); done.Add("Down"); return; }
+        if (roll == 1) { await Press("Ambush"); done.Add("Ambush"); return; }
+        var target = foes.FirstOrDefault(e => m.CanTarget(u, e));
+        if (target != null && roll < 6)
+        {
+            await Press("Fire"); await Hover(Game.CounterOf(target)); await SnapOnce("aim");
+            await Click(Game.CounterOf(target)); done.Add("Fire");
+            return;
+        }
+        var order = r.Next(2) == 0 ? Order.Run : Order.Advance;
+        float reach = order == Order.Run ? 29 : 14;
+        var foe = foes.OrderBy(e => V.Distance(e.Pos, u.Pos)).First();
+        for (int i = 0; i < 80; i++)
+        {
+            float a = MathF.Atan2(foe.Pos.Y - u.Pos.Y, foe.Pos.X - u.Pos.X) + (float)(r.NextDouble() - 0.5) * i / 15f;
+            var to = u.Pos + reach * (1 - i / 100f) * new V(MathF.Cos(a), MathF.Sin(a));
+            if (m.Check(new GiveOrder(p, u.Id, order, to)) != null) continue;
+            var at = Game.ToScreen(to);
+            // Skip spots hidden behind a hill or under a counter, as a player would.
+            if (Game.UnitAt(at) != null || Game.GroundUnder(at) is not V g || V.Distance(g, to) > 0.5f || m.Check(new GiveOrder(p, u.Id, order, g)) != null) continue;
+            await Press(order.ToString()); await Hover(at); await SnapOnce("move");
+            await Click(at); done.Add(order.ToString());
+            return;
+        }
+        await Press("Ambush"); done.Add("Ambush");
     }
 }
