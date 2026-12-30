@@ -11,6 +11,7 @@ public partial class World : Node3D
 {
     private static readonly Color[] Uniform = { new("5f7a45"), new("5d6670") };
     private Battlefield _field = null!;
+    private readonly List<StandardMaterial3D> _flags = new();
     private Image _paint = null!;
     private ImageTexture _ground = null!;
     private readonly Dictionary<int, Node3D> _squads = new();
@@ -23,7 +24,7 @@ public partial class World : Node3D
     public void Build(Match m)
     {
         foreach (var c in GetChildren()) { RemoveChild(c); c.QueueFree(); }
-        _squads.Clear(); _at.Clear();
+        _squads.Clear(); _at.Clear(); _flags.Clear();
         _field = m.Field;
         AddChild(new DirectionalLight3D { RotationDegrees = new(-48, -35, 0), ShadowEnabled = true, LightEnergy = 0.7f, DirectionalShadowMaxDistance = 400 });
         AddChild(new WorldEnvironment
@@ -38,6 +39,13 @@ public partial class World : Node3D
         foreach (var h in _field.Houses) BuildHouse(h);
         foreach (var w in _field.Woods) BuildWoods(w);
         foreach (var b in _field.Barriers) BuildBarrier(b);
+        foreach (var o in _field.Objectives)
+        {
+            var cloth = Mat("e8e4d8");
+            _flags.Add(cloth);
+            Add(new CylinderMesh { TopRadius = 0.2f, BottomRadius = 0.2f, Height = 10 }, Mat("4a3a28"), On(o.Pos, 5));
+            Add(new BoxMesh { Size = new(4.5f, 2.8f, 0.2f) }, cloth, On(o.Pos, 8.5f) + new Vector3(2.3f, 0, 0));
+        }
         foreach (var u in m.Units) _at[u.Id] = u.Pos;
     }
 
@@ -145,6 +153,8 @@ public partial class World : Node3D
 
     public void Animate(Match m, float delta)
     {
+        for (int i = 0; i < _flags.Count; i++)
+            _flags[i].AlbedoColor = m.HolderOf(i) is int side ? Main.FlagColor[side] : new Color("e8e4d8");
         foreach (var u in m.Units)
         {
             _at[u.Id] = V.Lerp(_at[u.Id], u.Pos, 1 - MathF.Exp(-6 * delta));

@@ -92,6 +92,7 @@ public partial class UiTest : Node
                 if (step > 600) throw new Exception("battle did not finish");
                 await Settle();
                 var m = Game.Match;
+                if (Enumerable.Range(0, m.Field.Objectives.Count).Any(i => m.HolderOf(i) != null)) { done.Add("Capture"); await SnapOnce("captured"); }
                 int before = m.Log.Count;
                 var phase = m.Phase;
                 if (phase is Phase.ReactDown or Phase.ReactAmbush)
@@ -123,7 +124,7 @@ public partial class UiTest : Node
             if (Game.Match.Turn != 1 || Game.Match.Phase != Phase.ChooseOrder) throw new Exception("new battle did not start");
         }
         GD.Print("Used by mouse: " + string.Join(", ", done.Order()));
-        foreach (var need in new[] { "Fire", "Advance", "Run", "Ambush", "Rally", "Down", "Assault", "Keep", "ReactDown", "ReactAmbush", "Extra", "Declined" })
+        foreach (var need in new[] { "Fire", "Advance", "Run", "Ambush", "Rally", "Down", "Assault", "Keep", "ReactDown", "ReactAmbush", "Extra", "Declined", "Capture" })
             if (!done.Contains(need)) throw new Exception("never used: " + need);
         GD.Print("UITEST PASSED");
     }
@@ -160,12 +161,16 @@ public partial class UiTest : Node
             return;
         }
         var order = r.Next(2) == 0 ? Order.Run : Order.Advance;
-        float reach = order == Order.Run ? 29 : 14;
+        float reach = order == Order.Run ? 29 : 14; // shortened below if the goal is nearer
         var foe = foes.OrderBy(e => V.Distance(e.Pos, u.Pos)).First();
+        // Half the time head for the nearest flag this side does not hold.
+        var flag = Enumerable.Range(0, m.Field.Objectives.Count).Where(i => m.HolderOf(i) != p).Select(i => m.Field.Objectives[i].Pos)
+            .OrderBy(o => V.Distance(o, u.Pos)).Cast<V?>().FirstOrDefault();
+        var goal = flag is V f && V.Distance(f, u.Pos) > 5 && r.Next(4) != 0 ? f : foe.Pos;
         for (int i = 0; i < 80; i++)
         {
-            float a = MathF.Atan2(foe.Pos.Y - u.Pos.Y, foe.Pos.X - u.Pos.X) + (float)(r.NextDouble() - 0.5) * i / 15f;
-            var to = u.Pos + reach * (1 - i / 100f) * new V(MathF.Cos(a), MathF.Sin(a));
+            float a = MathF.Atan2(goal.Y - u.Pos.Y, goal.X - u.Pos.X) + (float)(r.NextDouble() - 0.5) * i / 15f;
+            var to = u.Pos + MathF.Min(reach, V.Distance(goal, u.Pos)) * (1 - i / 100f) * new V(MathF.Cos(a), MathF.Sin(a));
             if (m.Check(new GiveOrder(p, u.Id, order, to)) != null) continue;
             var at = Game.ToScreen(to);
             // Skip spots hidden behind a hill or under a counter, as a player would.

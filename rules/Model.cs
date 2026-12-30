@@ -7,14 +7,15 @@ public enum UnitKind { Squad, MachineGun, Officer }
 public enum Cover { None, Soft, Hard }
 public enum Phase { ChooseOrder, ChooseShot, ReactDown, ReactAmbush, KeepOrders, Over }
 
-/// <summary>Priority: casualties are taken from the lowest priority first.</summary>
-public record Weapon(string Name, float Range, int Shots, int Pen, int Priority)
+/// <summary>Priority: casualties are taken from the lowest priority first.
+/// SetUp weapons cannot fire on an Advance.</summary>
+public record Weapon(string Name, float Range, int Shots, int Pen, int Priority, bool SetUp = false)
 {
     public static readonly Weapon Pistol = new("Pistol", 15, 1, 0, 0);
     public static readonly Weapon Rifle = new("Rifle", 60, 1, 0, 1);
     public static readonly Weapon Smg = new("Submachine gun", 25, 2, 0, 2);
     public static readonly Weapon Lmg = new("Light machine gun", 80, 5, 0, 3);
-    public static readonly Weapon Mmg = new("Medium machine gun", 90, 7, 0, 4);
+    public static readonly Weapon Mmg = new("Medium machine gun", 90, 7, 0, 4, SetUp: true);
 }
 
 public class Unit
@@ -30,7 +31,10 @@ public class Unit
     public Order Order { get; set; }
     public int Pins { get; set; }
     public bool Alive => Men.Count > 0;
-    public float MaxRange => Men.Count == 0 ? 0 : Men.Max(w => w.Range);
+    /// <summary>The weapons that can fire at this distance.</summary>
+    public IEnumerable<Weapon> Firing(float distance, bool moved) => Men.Where(w => w.Range >= distance && !(moved && w.SetUp));
+    /// <summary>Longest reach right now, which is shorter for a machine gun team that has advanced.</summary>
+    public float MaxRange => Firing(0, Order == Order.Advance).Select(w => w.Range).DefaultIfEmpty(0).Max();
 }
 
 public record Area(float X, float Y, float W, float H)
@@ -44,10 +48,14 @@ public record Barrier(Vector2 A, Vector2 B, Cover Cover);
 /// <summary>A round hill: flat on top, with a smooth slope down to its outer radius.</summary>
 public record Hill(Vector2 Centre, float TopRadius, float Radius, float Height);
 
+/// <summary>Ground worth holding. A side takes it by being the only one there at the end of a turn.</summary>
+public record Objective(string Name, Vector2 Pos);
+
 public class Battlefield
 {
     public float Width { get; init; } = 180;
     public float Height { get; init; } = 120;
+    public List<Objective> Objectives { get; init; } = new();
     public List<Hill> Hills { get; init; } = new();
     public List<Area> Woods { get; init; } = new();
     public List<Area> Houses { get; init; } = new();
@@ -178,6 +186,10 @@ public static class Tuning
     public const int Turns = 6;
     public const float Advance = 15, Run = 30;
     public const float CloseRange = 15;
+    /// <summary>Beyond this distance every shot is harder.</summary>
+    public const float LongRange = 45;
+    /// <summary>Units with this many soldiers or fewer are harder to hit.</summary>
+    public const int SmallTarget = 3;
     public const float Contact = 5;
     public const float CoverReach = 6;
     public const float WoodsSight = 12;
@@ -188,6 +200,9 @@ public static class Tuning
     public const float HighGround = 4;
     /// <summary>How much higher a defender must be to strike first.</summary>
     public const float UphillAssault = 3;
+    public const float ObjectiveRadius = 8;
+    /// <summary>Points per objective at the end of each turn, and per enemy unit destroyed.</summary>
+    public const int HoldPoints = 1, KillPoints = 1;
     public const float OfficerRadius = 20;
     public const int OfficerBonus = 2;
     /// <summary>How many nearby units an officer may order straight after acting.</summary>

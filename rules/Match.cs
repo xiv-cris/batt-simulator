@@ -1,7 +1,7 @@
 using System.Numerics;
 namespace Hedgerow.Rules;
 
-public record ShotPreview(int Shots, int HitOn, int DamageOn, int SaveOn, Cover Cover, double Casualties);
+public record ShotPreview(int Shots, int HitOn, int DamageOn, int SaveOn, Cover Cover, double Casualties, string Modifiers);
 
 /// <summary>
 /// The whole game with no graphics. Players change it only through Apply(command), so the same
@@ -26,6 +26,8 @@ public class Match
     public int? Winner { get; private set; }
     public List<GameEvent> Log { get; } = new();
 
+    private readonly int?[] _held;
+    private readonly int[] _holdPoints = new int[2];
     private readonly IDice _dice;
     private readonly int[] _startCount = new int[2];
     private readonly HashSet<int> _kept = new();
@@ -38,6 +40,7 @@ public class Match
     public Match(Battlefield field, List<Unit> units, IDice dice)
     {
         Field = field; Units = units; _dice = dice;
+        _held = new int?[field.Objectives.Count];
         foreach (var u in units) _startCount[u.Owner]++;
         Say("Turn 1 begins.");
         DrawDie();
@@ -54,6 +57,11 @@ public class Match
     /// <summary>A side has one die in the bag for each living unit with no order.</summary>
     public int DiceInBag(int owner) => Living(owner).Count(u => u.Order == Order.None);
     public int Lost(int owner) => _startCount[owner] - Living(owner).Count();
+    /// <summary>Who last captured the objective. It stays theirs until the enemy takes it.</summary>
+    public int? HolderOf(int objective) => _held[objective];
+    public bool IsAt(int owner, int objective) =>
+        Living(owner).Any(u => Vector2.Distance(u.Pos, Field.Objectives[objective].Pos) <= Tuning.ObjectiveRadius);
+    public int Points(int owner) => _holdPoints[owner] + Tuning.KillPoints * Lost(1 - owner);
     public string Label(Unit u) => $"{Sides[u.Owner]} {u.Name}";
 
     // ---------- Legality ----------
@@ -153,19 +161,23 @@ public class Match
     public ShotPreview Preview(Unit s, Unit t, bool moved)
     {
         float d = Vector2.Distance(s.Pos, t.Pos);
-        int shots = s.Men.Where(w => w.Range >= d).Sum(w => w.Shots);
+        int shots = s.Firing(d, moved).Sum(w => w.Shots);
         int hit = 4;
-        if (d <= Tuning.CloseRange) hit--;
-        if (moved) hit++;
-        if (s.Pins > 0) hit++;
-        if (s.Quality == Quality.Inexperienced) hit++;
+        var notes = new List<string>();
+        void Mod(bool applies, int change, string note) { if (applies) { hit += change; notes.Add(note); } }
+        Mod(d <= Tuning.CloseRange, -1, "+1 close range");
+        Mod(d > Tuning.LongRange, 1, "-1 long range");
+        Mod(t.Men.Count <= Tuning.SmallTarget, 1, "-1 small target");
+        Mod(moved, 1, "-1 moved");
+        Mod(s.Pins > 0, 1, "-1 pinned");
+        Mod(s.Quality == Quality.Inexperienced, 1, "-1 inexperienced");
         hit = Math.Clamp(hit, 2, 6);
         int dmg = Tuning.DamageOn(t.Quality);
         var cover = Field.CoverFrom(s.Pos, t.Pos);
         int save = cover switch { Cover.Hard => 4, Cover.Soft => 5, _ => 7 };
         if (t.Order == Order.Down) save = Math.Min(save - 1, 5);
         double each = P(hit) * P(dmg) * (1 - P(save));
-        return new(shots, hit, dmg, save, cover, Math.Min(shots * each, t.Men.Count));
+        return new(shots, hit, dmg, save, cover, Math.Min(shots * each, t.Men.Count), string.Join(", ", notes));
         static double P(int on) => Math.Clamp((7 - on) / 6.0, 0, 1);
     }
 
@@ -356,7 +368,7 @@ public class Match
         var p = Preview(s, t, moved);
         float d = Vector2.Distance(s.Pos, t.Pos);
         int hits = 0, wounds = 0;
-        foreach (var w in s.Men.Where(w => w.Range >= d))
+        foreach (var w in s.Firing(d, moved))
         {
             int h = Roll(w.Shots, p.HitOn);
             hits += h;
@@ -435,8 +447,22 @@ public class Match
         DrawDie();
     }
 
+    private void ScoreObjectives()
+    {
+        for (int i = 0; i < _held.Length; i++)
+        {
+            bool a = IsAt(0, i), b = IsAt(1, i);
+            int? now = a == b ? _held[i] : a ? 0 : 1;
+            if (now != _held[i]) Say($"{Sides[now!.Value]} capture the {Field.Objectives[i].Name}!");
+            _held[i] = now;
+            if (now is int p) _holdPoints[p] += Tuning.HoldPoints;
+        }
+        if (_held.Length > 0) Say($"End of turn {Turn}. Points: Allies {Points(0)}, Germans {Points(1)}.");
+    }
+
     private void EndTurn()
     {
+        ScoreObjectives();
         if (Turn >= Tuning.Turns) { Finish(); return; }
         _kept.Clear();
         AskKeep(0);
@@ -460,9 +486,12 @@ public class Match
     {
         Phase = Phase.Over;
         Commander = null;
-        int a = Lost(0), b = Lost(1);
-        Winner = a == b ? null : a < b ? 0 : 1;
-        Say(Winner is int w ? $"The {Sides[w]} win. Units lost: Allies {a}, Germans {b}." : $"A draw. Each side lost {a}.");
+        int a = Points(0), b = Points(1);
+        bool alive0 = Living(0).Any(), alive1 = Living(1).Any();
+        // Wiping out the enemy wins outright, whatever the points say.
+        Winner = alive0 != alive1 ? (alive0 ? 0 : 1) : a == b ? null : a > b ? 0 : 1;
+        string why = alive0 != alive1 ? " by wiping out the enemy" : "";
+        Say((Winner is int w ? $"The {Sides[w]} win{why}." : "A draw.") + $" Points: Allies {a}, Germans {b}.");
     }
 
     private void Say(string text, EventKind kind = EventKind.Info, Vector2 from = default, Vector2 to = default) =>

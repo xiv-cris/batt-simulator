@@ -15,6 +15,9 @@ public static class Scenario
         }
         f.Hills.Add(new(new(68, 92), 10, 25, 8));
         f.Hills.Add(new(new(112, 28), 10, 25, 8));
+        f.Objectives.Add(new("Crossroads", new(90, 60)));
+        f.Objectives.Add(new("West Hill", new(68, 92)));
+        f.Objectives.Add(new("East Hill", new(112, 28)));
         f.Roads.Add(new(0, 57, 180, 6));
         f.Roads.Add(new(87, 0, 6, 120));
         Both(f.Woods, new(48, 8, 24, 24));

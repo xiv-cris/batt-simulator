@@ -139,7 +139,7 @@ Test("Assault over a wall on a Down unit: no first strike", () =>
 });
 Test("Heavy losses force a morale check", () =>
 {
-    var m = M(new FakeDice(4, 4, 6, 6), null, U(0, 0, 10, 10, 1), U(1, 1, 50, 10, 2));
+    var m = M(new FakeDice(5, 4, 6, 6), null, U(0, 0, 10, 10, 1), U(1, 1, 50, 10, 2));
     Ok(m.Apply(new GiveOrder(0, 0, Order.Fire, null, 1))); Ok(m.Apply(new React(1, false)));
     Eq(false, m.Get(1).Alive);
 });
@@ -188,6 +188,8 @@ Test("The map is fair: sight works both ways and both sides match", () =>
     var (f, _) = Scenario.Crossroads(); var r = new Random(1);
     V P() => new(r.NextSingle() * 180, r.NextSingle() * 120);
     V Flip(V p) => new(180 - p.X, 120 - p.Y);
+    foreach (var o in f.Objectives)
+        if (!f.Objectives.Any(x => V.Distance(x.Pos, Flip(o.Pos)) < 0.01f)) throw new Exception("unfair objective " + o.Name);
     int sightDiff = 0, sideDiff = 0; const int n = 20000;
     for (int i = 0; i < n; i++)
     {
@@ -225,9 +227,55 @@ Test("Officer: no extra order after going Down, failing or panicking", () =>
         Eq<Unit?>(null, m.Commander, $"{order} with {pins} pins");
     }
 });
+Test("Objectives: capture alone, contest, keep after leaving, score each turn", () =>
+{
+    var f = new Battlefield { Objectives = { new("Flag", new(50, 50)) } };
+    var m = M(new FakeDice(), f, U(0, 0, 50, 45), U(1, 1, 50, 70));
+    void Turn(V a, V b)
+    {
+        // Moves both units without the dice, then plays the turn out on Ambush.
+        m.Get(0).Pos = a; m.Get(1).Pos = b;
+        while (m.Phase == Phase.ChooseOrder) Ok(m.Apply(new GiveOrder(m.Decider, m.Living(m.Decider).First(m.CanOrder).Id, Order.Ambush)));
+        while (m.Phase == Phase.KeepOrders) Ok(m.Apply(new KeepOrders(m.Decider, Array.Empty<int>())));
+    }
+    Turn(new(50, 45), new(50, 70)); Eq<int?>(0, m.HolderOf(0), "captured"); Eq(1, m.Points(0));
+    Turn(new(50, 45), new(50, 55)); Eq<int?>(0, m.HolderOf(0), "contested stays"); Eq(2, m.Points(0));
+    Turn(new(10, 10), new(50, 70)); Eq<int?>(0, m.HolderOf(0), "kept after leaving"); Eq(3, m.Points(0));
+    Turn(new(10, 10), new(50, 57)); Eq<int?>(1, m.HolderOf(0), "taken"); Eq(3, m.Points(0)); Eq(1, m.Points(1));
+    Turn(new(10, 10), new(50, 57)); Turn(new(10, 10), new(50, 57));
+    Eq(Phase.Over, m.Phase); Eq(3, m.Points(1), "the last turn scores too"); Eq<int?>(null, m.Winner);
+});
+Test("Destroyed units score, and wiping out the enemy wins outright", () =>
+{
+    var f = new Battlefield { Objectives = { new("Flag", new(100, 100)) } };
+    var m = M(new FakeDice(4, 1, 4, 4) { Draws = new(new[] { 0, 0, 0 }) }, f, U(0, 0, 10, 10, 2), U(2, 0, 10, 40), U(1, 1, 30, 10, 2));
+    Ok(m.Apply(new GiveOrder(0, 0, Order.Run, null, 1)));
+    Eq(1, m.Points(0)); Eq(Phase.Over, m.Phase); Eq<int?>(0, m.Winner);
+});
+Test("Long range and small targets are each harder to hit", () =>
+{
+    var m = M(new FakeDice(), null, U(0, 0, 10, 10), U(1, 1, 55, 10), U(2, 1, 56, 20), U(3, 1, 40, 10, 3), U(4, 1, 60, 30, 3));
+    ShotPreview P(int id) => m.Preview(m.Get(0), m.Get(id), false);
+    Eq(4, P(1).HitOn, "exactly 45 m"); Eq("", P(1).Modifiers);
+    Eq(5, P(2).HitOn, "beyond 45 m"); Eq(5, P(3).HitOn, "three men"); Eq(6, P(4).HitOn, "both");
+    Eq("-1 long range, -1 small target", P(4).Modifiers);
+    Eq(6, m.Preview(m.Get(0), m.Get(4), true).HitOn, "never worse than 6+");
+});
+Test("A machine gun cannot fire on an Advance, but its crew's pistols can", () =>
+{
+    Unit Team(float x) => new() { Id = 0, Owner = 0, Name = "MG", Kind = UnitKind.MachineGun, Pos = new(x, 10), Men = { Weapon.Mmg, Weapon.Pistol, Weapon.Pistol } };
+    var far = M(new FakeDice { Draws = new(new[] { 0, 99 }) }, null, Team(10), U(1, 1, 60, 10));
+    Eq(true, far.CanTarget(far.Get(0), far.Get(1)), "standing still");
+    Ok(far.Apply(new GiveOrder(0, 0, Order.Advance, new(20, 10))));
+    Eq(Phase.ChooseOrder, far.Phase, "no shot offered"); Eq(1, far.Decider);
+    var near = M(new FakeDice(1, 1), null, Team(10), U(1, 1, 32, 10));
+    Ok(near.Apply(new GiveOrder(0, 0, Order.Advance, new(20, 10))));
+    Eq(Phase.ChooseShot, near.Phase); Eq(2, near.Preview(near.Get(0), near.Get(1), true).Shots, "pistols only");
+    Ok(near.Apply(new Shoot(0, 1))); Ok(near.Apply(new React(1, false)));
+});
 Test("2000 random full matches finish, stay valid and replay exactly", () =>
 {
-    int[] wins = new int[3]; int extra = 0, asked = 0, ambush = 0, assaults = 0;
+    int[] wins = new int[3]; int extra = 0, flags = 0, asked = 0, ambush = 0, assaults = 0;
     for (int seed = 0; seed < 2000; seed++)
     {
         var r = new Random(seed); var m = Match.New(seed); var played = new List<Command>();
@@ -244,12 +292,13 @@ Test("2000 random full matches finish, stay valid and replay exactly", () =>
                 if (!m.Field.Inside(u.Pos) || u.Pins < 0 || m.Field.Houses.Any(h => h.Contains(u.Pos))) throw new Exception("bad state, seed " + seed);
         }
         wins[m.Winner ?? 2]++;
+        flags += Enumerable.Range(0, 3).Count(i => m.HolderOf(i) != null);
         var again = Match.New(seed);
         foreach (var c in played) Ok(again.Apply(c));
         if (!again.Log.SequenceEqual(m.Log)) throw new Exception("replay differs, seed " + seed);
     }
-    Console.WriteLine($"      Allies {wins[0]}, Germans {wins[1]}, draws {wins[2]}; down prompts {asked}, ambush prompts {ambush}, assaults {assaults}, extra orders {extra}");
-    if (extra == 0 || asked == 0 || ambush == 0 || assaults == 0) throw new Exception("some rules were never exercised");
+    Console.WriteLine($"      Allies {wins[0]}, Germans {wins[1]}, draws {wins[2]}; down prompts {asked}, ambush prompts {ambush}, assaults {assaults}, extra orders {extra}, flags held at the end {flags}");
+    if (flags == 0 || extra == 0 || asked == 0 || ambush == 0 || assaults == 0) throw new Exception("some rules were never exercised");
 });
 
 Console.WriteLine($"\n{passed} passed, {failed} failed");

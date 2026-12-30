@@ -10,6 +10,8 @@ namespace Hedgerow;
 public partial class Main : Node3D
 {
     private static readonly Color[] SideColor = { new("4f7f52"), new("6b7480") };
+    /// <summary>Brighter than the uniforms, so flags stand out from the ground.</summary>
+    public static readonly Color[] FlagColor = { new("3f9b4a"), new("4a6fa5") };
     private static readonly Color Gold = new("f2c14e"), Bad = new("e07a5f"), Ink = new("1c211b");
 
     public Match Match { get; private set; } = null!;
@@ -57,7 +59,7 @@ public partial class Main : Node3D
         _prompt = AddLabel(new(1108, 12), new(360, 78), 18);
         _buttons = new VBoxContainer { Position = new(1108, 94), Size = new(360, 330) };
         _ui.AddChild(_buttons);
-        _hint = AddLabel(new(1108, 410), new(360, 100), 15);
+        _hint = AddLabel(new(1108, 372), new(360, 140), 15);
         _log = new RichTextLabel { Position = new(1108, 516), Size = new(360, 264), ScrollFollowing = true };
         _log.AddThemeFontSizeOverride("normal_font_size", 14);
         _ui.AddChild(_log);
@@ -100,7 +102,7 @@ public partial class Main : Node3D
             _log.AppendText(e.Text + "\n");
             if (e.Kind == EventKind.Shot) _tracers.Add((_world.On(e.From, 2), _world.On(e.To, 2), 1.5f));
         }
-        _title.Text = $"Turn {Math.Min(Match.Turn, Tuning.Turns)} of {Tuning.Turns}     Dice in bag: Allies {Match.DiceInBag(0)}, Germans {Match.DiceInBag(1)}     Units lost: Allies {Match.Lost(0)}, Germans {Match.Lost(1)}";
+        _title.Text = $"Turn {Math.Min(Match.Turn, Tuning.Turns)} of {Tuning.Turns}     Dice in bag: Allies {Match.DiceInBag(0)}, Germans {Match.DiceInBag(1)}     Points: Allies {Match.Points(0)}, Germans {Match.Points(1)}";
         BuildPanel();
     }
 
@@ -124,7 +126,7 @@ public partial class Main : Node3D
                 _prompt.Text = $"{side} {u.Name}: {u.Men.Count} men, pins: {u.Pins}, morale {Match.MoraleOf(u)}. " +
                     (_order == Order.None ? "Choose an order." : _order == Order.Fire ? "Click a target." : _order == Order.Run ? "Click a spot, or an enemy to assault." : "Click a spot to move to.");
                 AddOrder(Order.Fire, "Fire: shoot at full effect");
-                AddOrder(Order.Advance, $"Advance: move {Tuning.Advance} m, then shoot");
+                AddOrder(Order.Advance, $"Advance: move {Tuning.Advance} m, " + (u.Men.Any(w => w.SetUp) ? "but can't fire the MG" : "then shoot"));
                 AddOrder(Order.Run, $"Run: move {Tuning.Run} m, or assault");
                 AddOrder(Order.Ambush, "Ambush: wait for an enemy to move");
                 AddOrder(Order.Rally, "Rally: try to remove all pins");
@@ -156,7 +158,7 @@ public partial class Main : Node3D
                 AddButton("Continue", () => Send(new KeepOrders(p, _keep.ToArray())));
                 break;
             case Phase.Over:
-                _prompt.Text = Match.Winner is int w ? $"The {Match.Sides[w]} win!" : "The battle is a draw.";
+                _prompt.Text = (Match.Winner is int w ? $"The {Match.Sides[w]} win!" : "The battle is a draw.") + $" Points: Allies {Match.Points(0)}, Germans {Match.Points(1)}.";
                 AddButton("New battle", () => NewGame((int)(GD.Randi() & 0x7fffffff)));
                 break;
         }
@@ -253,14 +255,15 @@ public partial class Main : Node3D
     private string MoveHint(V from, V to)
     {
         float climb = Match.Field.Climb(from, to);
-        return $"Move costs {Match.Field.MoveCost(from, to):0} m" + (climb >= 0.5f ? $", including {climb:0} m of climbing" : "") + $". Height there: {Match.Field.GroundAt(to):0} m.";
+        return $"Move costs {Match.Field.MoveCost(from, to):0} m" + (climb >= 0.5f ? $", including {climb:0} m of climbing" : "") + $". Height there: {Match.Field.GroundAt(to):0} m." +
+            string.Concat(Match.Field.Objectives.Where(o => V.Distance(o.Pos, to) <= Tuning.ObjectiveRadius).Select(o => $" On the {o.Name} objective."));
     }
 
     private string Odds(Unit s, Unit t, bool moved)
     {
         var o = Match.Preview(s, t, moved);
         string save = o.SaveOn <= 6 ? $"saves on {o.SaveOn}+" : "no save";
-        return $"{o.Shots} shots, hit on {o.HitOn}+, damage on {o.DamageOn}+, {save} (cover: {o.Cover}{(Match.Field.HighGround(s.Pos, t.Pos) ? ", high ground" : "")}). Average losses: {o.Casualties:0.0}";
+        return $"{o.Shots} shots, hit on {o.HitOn}+{(o.Modifiers == "" ? "" : $" ({o.Modifiers})")}, damage on {o.DamageOn}+, {save} (cover: {o.Cover}{(Match.Field.HighGround(s.Pos, t.Pos) ? ", high ground" : "")}). Average losses: {o.Casualties:0.0}";
     }
 
     // ---------- Camera ----------
@@ -313,9 +316,11 @@ public partial class Main : Node3D
 
     private void DrawOverlay()
     {
+        for (int i = 0; i < Match.Field.Objectives.Count; i++) DrawObjective(i);
         DrawAim();
         foreach (var t in _tracers) Line(t.From, t.To, new Color(Gold, Math.Min(1, t.Left)), 3);
         foreach (var u in Match.Units.Where(u => u.Alive).OrderBy(u => CounterOf(u).Y)) DrawUnit(u);
+        Text(new(12, 753), $"Flags: be the only side inside the circle when a turn ends to capture. {Tuning.HoldPoints} point per flag each turn, {Tuning.KillPoints} per enemy unit destroyed.", 13, Colors.White);
         Text(new(12, 772), "Hedge 5+ save     Stone wall 4+ save     Woods 5+ save, slow     Yellow dots: pins     Dark ground while aiming: out of sight or range", 13, Colors.White);
         Text(new(12, 791), "Move view: WASD     Rotate: Q, E or middle-drag     Zoom: wheel     From above: T     Reset view: Home     Cancel: right-click", 13, Colors.White);
     }
@@ -348,6 +353,17 @@ public partial class Main : Node3D
         else if (_cursor is V to)
             // Follows the slope, so the climb is visible.
             for (int i = 0; i < 20; i++) Line(_world.On(V.Lerp(u.Pos, to, i / 20f), 0.4f), _world.On(V.Lerp(u.Pos, to, (i + 1) / 20f), 0.4f), color, 3);
+    }
+
+    private void DrawObjective(int i)
+    {
+        var o = Match.Field.Objectives[i];
+        var color = Match.HolderOf(i) is int side ? FlagColor[side].Lightened(0.3f) : Colors.White;
+        Ring(o.Pos, Tuning.ObjectiveRadius, color);
+        var top = _world.On(o.Pos, 12);
+        if (_camera.IsPositionBehind(top)) return;
+        string state = Match.IsAt(0, i) && Match.IsAt(1, i) ? "contested" : Match.HolderOf(i) is int s ? Match.Sides[s] : "nobody";
+        Text(_camera.UnprojectPosition(top) + new Vector2(-40, 0), $"{o.Name}: {state}", 14, color);
     }
 
     private void DrawUnit(Unit u)
